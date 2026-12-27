@@ -35,6 +35,23 @@ Two commands work without a window:
 | Settings | `~/.config/deadbolt/settings.json` |
 | Pictures, log | `~/.cache/deadbolt/` |
 
+## Groups
+
+Some mods have a main file and extra files, such as recolors or sounds. In Deadbolt, an extra file can be an **add-on** of the main mod:
+
+- An add-on wins over its main mod. The higher add-on wins over the lower one.
+- If you turn off the main mod, its add-ons do not load. Each add-on keeps its own switch.
+- When you install a second file from the same page, the app asks if it is an add-on, another version, or a replacement.
+- To make a group yourself, drag a mod onto another mod, or right-click it and choose **Make it an add-on**. To undo this, drag it out, or choose **Take it out of the group**.
+
+If one download has more than one VPK file, each file has its own switch.
+
+To change many mods at once, click **Select**, or use Ctrl and Shift clicks.
+
+## Details of a mod
+
+Right-click a mod and choose **Edit details**. You can change the GameBanana page, the name, the author and the version as often as you want. Choose which file of the page you have, so that **Update mods** can update it.
+
 ## Share your mods
 
 Click **Export** to get a code such as `DEADBOLT1-…`, or to save a text file. Both hold the links, the files, the order, and which mods are on. The code needs no server, so it does not expire.

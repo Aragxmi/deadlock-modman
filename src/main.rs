@@ -1,6 +1,6 @@
 use deadbolt::config::{Settings, backup_dir};
 use deadbolt::gameinfo::{self, Outcome};
-use deadbolt::library::Library;
+use deadbolt::library::{Library, is_on};
 use deadbolt::{APP_NAME, VERSION, steam, ui};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -40,9 +40,10 @@ fn fix() -> ExitCode {
 
 fn list() -> ExitCode {
     let Some(game) = game(&Settings::load()) else { return ExitCode::FAILURE };
-    for m in Library::open(&game).mods {
-        let slot = m.slots().next().filter(|_| m.enabled).map_or("--".into(), |s| format!("{s:02}"));
-        println!("{}", [slot, m.name, m.version, m.author, m.url].join("  ").trim_end());
+    let mods = Library::open(&game).mods;
+    for m in &mods {
+        let slot = m.slots().next().filter(|_| is_on(&mods, m)).map_or("--".into(), |s| format!("{s:02}"));
+        println!("{}", [slot.as_str(), &m.name, &m.version, &m.author, &m.url].join("  ").trim_end());
     }
     ExitCode::SUCCESS
 }

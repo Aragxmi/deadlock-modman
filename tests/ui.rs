@@ -49,6 +49,7 @@ impl Env {
             self.settle();
             assert!(start.elapsed() < Duration::from_secs(10), "it did not happen");
         }
+        self.settle(); // a window in the middle moves when it grows
     }
 
     #[track_caller]
@@ -84,6 +85,14 @@ impl Env {
         self.ui.query_all_by_role_and_label(Role::Button, text).nth(n).unwrap_or_else(|| panic!("no {text:?} number {n}")).click();
         self.ui.step();
         self.settle();
+    }
+
+    /// Click a button of the open dialog. It is in front of a button with the same name on the page.
+    #[track_caller]
+    fn press(&mut self, text: &str) {
+        let n = self.ui.query_all_by_role_and_label(Role::Button, text).count();
+        assert!(n > 0, "no button {text:?}");
+        self.click_nth(text, n - 1);
     }
 
     fn message(&self) -> String {
@@ -162,7 +171,8 @@ fn install_switch_and_remove_options() {
         // The second color: keep both, and only the new one is on.
         e.click_nth("Install", 0);
         e.see("You already have Yamato remodel");
-        e.click("Keep both");
+        e.see("New file: yamato_remodel_color_2_white.zip");
+        e.press("Install");
         assert!(e.message().contains("turned off"), "{}", e.message());
         e.click("Back to the list");
         e.click("Installed");
@@ -351,7 +361,7 @@ fn export_and_import() {
         e.click("Install");
         e.link("deadlock-mod-manager:https://gamebanana.com/mmdl/1851505,Mod,691863");
         e.link("deadlock-mod-manager:https://gamebanana.com/mmdl/1851502,Mod,691863");
-        e.click("Keep both");
+        e.press("Install");
         deadbolt::vpk::write_for_tests(&e.game.join("addons/pak40_dir.vpk"), &[("models/a.vmdl_c", b"?")], None);
         e.click("Installed");
         e.wait_for("4 mods, 3 on");
@@ -440,5 +450,183 @@ fn pictures_show_and_come_back() {
         e.link("https://gamebanana.com/mods/694568");
         e.wait(|e| e.mock.hits("/img/ss/694568-0.png") > 0 && e.ui.state().pictures_waiting() == 0);
         assert_eq!(e.ui.state().pictures_failed(), 0);
+    });
+}
+
+/// A page with a main file and optional files, and the main file is installed.
+fn shiv(e: &mut Env) {
+    let parts: Vec<String> = (0..10).map(|i| format!("models/heroes_staging/shiv/part{i}.vmdl_c")).collect();
+    e.mock.add("Mod", 756_293, "Shiv Resharpened", "PloobisMDL", 33295, 33323, "1.1", "show");
+    for (id, name, n, about) in [
+        (1_933_454, "shiv_resharpened_v1_1.zip", 10, "Shiv model + Default Textures + Anims"),
+        (1_944_540, "golden_gun_11.zip", 1, "Optional GOLDEN GUN recolor for all Skins"),
+        (1_933_347, "fine_shade_of_purple.zip", 3, "Optional PURPLE + GOLD recolor"),
+    ] {
+        let files: Vec<(&str, &[u8])> = parts[..n].iter().map(|f| (f.as_str(), name.as_bytes())).collect();
+        e.mock.zip(756_293, id, name, &[("pak01_dir.vpk", &files)], "1", about, 1_797_156_000);
+    }
+    e.link("deadlock-mod-manager:https://gamebanana.com/mmdl/1933454,Mod,756293");
+}
+
+#[test]
+fn add_ons_go_under_the_main_mod() {
+    isolated("add_ons_go_under_the_main_mod", || {
+        let mut e = Env::new();
+        shiv(&mut e);
+        // The note says "Optional", so "Add it to" is the first choice.
+        e.link("deadlock-mod-manager:https://gamebanana.com/mmdl/1944540,Mod,756293");
+        e.see("Add it to Shiv model + Default Textures + Anims");
+        e.press("Install");
+        assert_eq!(e.message(), "Optional GOLDEN GUN recolor for all Skins is an add-on of Shiv Resharpened now.");
+        e.link("deadlock-mod-manager:https://gamebanana.com/mmdl/1933347,Mod,756293");
+        e.press("Install");
+        e.click("Installed");
+        e.see("3 mods, 3 on");
+        e.see("Optional PURPLE + GOLD recolor");
+        // Hide and show the group.
+        e.click("Hide 2 add-ons");
+        assert!(!e.has("Turn Optional PURPLE + GOLD recolor on or off"));
+        e.click("Show 2 add-ons");
+        e.click("Turn Shiv Resharpened on or off");
+        e.see("3 mods, 0 on");
+        assert!(e.vpks().is_empty());
+        e.click("Turn Optional PURPLE + GOLD recolor on or off");
+        e.click("Turn Shiv Resharpened on or off");
+        assert_eq!(e.vpks().len(), 2);
+        e.click("Turn Optional PURPLE + GOLD recolor on or off");
+        // Out of the group: it lands above its old main mod, and both stay on.
+        e.click_nth("More actions", 1);
+        e.click("Take it out of the group");
+        assert!(e.message().contains("is not an add-on any more."), "{}", e.message());
+        e.see("3 mods, 3 on");
+        e.see("Hide 1 add-on");
+        // And back, with the dialog.
+        e.click_nth("More actions", 0);
+        e.click("Make it an add-on");
+        e.click("Shiv Resharpened");
+        e.click("Add to this mod");
+        e.see("Hide 2 add-ons");
+        // Remove the group.
+        e.click_nth("More actions", 0);
+        e.click("Remove");
+        e.see("Also remove 2 add-ons");
+        e.click("Remove");
+        e.see("No mods yet");
+        assert!(e.vpks().is_empty());
+    });
+}
+
+#[test]
+fn select_many_mods() {
+    isolated("select_many_mods", || {
+        let mut e = Env::new();
+        for i in 1..=4 {
+            e.link(&format!("deadlock-mod-manager:https://gamebanana.com/mmdl/{},Mod,{}", 2_000_000 + i, 700_000 + i));
+        }
+        e.click("Installed");
+        e.see("4 mods, 4 on");
+        e.click("Select");
+        e.see("0 selected");
+        let names: Vec<String> = e.ui.query_all_by_label_contains("Select Midnight").map(|n| n.accesskit_node().label().unwrap()).collect();
+        assert_eq!(names.len(), 4);
+        e.click(&names[0]);
+        // Shift selects everything between the last click and this one.
+        let shift = Modifiers::SHIFT;
+        e.ui.query_all_by_label(&names[2]).next().unwrap().click_modifiers(shift);
+        e.settle();
+        e.see("3 selected");
+        e.click("Turn off");
+        assert!(e.message().starts_with("3 mods are off."), "{}", e.message());
+        assert_eq!(e.vpks().len(), 1);
+        e.click("Turn on");
+        assert_eq!(e.vpks().len(), 4);
+        e.click("Remove");
+        e.see("Remove 3 mods?");
+        e.click_nth("Remove", 1);
+        assert!(e.vpks().len() == 1 && e.message().starts_with("3 mods are removed."), "{}", e.message());
+        // Keys: all, then the Delete key, then Escape twice.
+        e.ui.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        e.settle();
+        e.see("1 selected");
+        e.ui.key_press(Key::Delete);
+        e.settle();
+        e.see("Remove Midnight");
+        e.ui.key_press(Key::Escape);
+        e.settle();
+        e.see("1 selected");
+        e.ui.key_press(Key::Escape);
+        e.settle();
+        assert!(!e.has("selected") && e.vpks().len() == 1);
+    });
+}
+
+#[test]
+fn details_of_an_unknown_file() {
+    isolated("details_of_an_unknown_file", || {
+        let mut e = Env::new();
+        shiv(&mut e);
+        e.click("Installed");
+        deadbolt::vpk::write_for_tests(&e.game.join("addons/pak40_dir.vpk"), &[("models/heroes_staging/shiv/part0.vmdl_c", b"?")], None);
+        e.wait_for("Not identified. It changes Shiv: models.");
+        e.click_nth("More actions", 1);
+        e.click("Link a GameBanana page");
+        e.ui.event(eframe::egui::Event::Paste("https://gamebanana.com/mods/694568".into()));
+        e.wait_for("Which file is it?");
+        // The app asks for the file, and Save waits for the answer.
+        let save = |e: &Env| e.ui.query_all_by_role_and_label(Role::Button, "Save").next().unwrap().accesskit_node().is_disabled();
+        assert!(save(&e));
+        e.click("I do not know");
+        assert!(!save(&e));
+        e.click("Save");
+        assert_eq!(e.message(), "The details of Vatican Vindicta (CITY NEVERS SLEEPS) are saved.");
+        e.see("Choose the installed file in Edit details to get updates.");
+        // It was the wrong page. Change it, and choose the file.
+        e.click_nth("More actions", 1);
+        e.click("Edit details");
+        e.wait_for("Which file is it?");
+        e.ui.query_all_by_role(Role::TextInput).find(|n| n.accesskit_node().value().is_some_and(|v| v.contains("694568"))).unwrap().focus();
+        e.ui.step();
+        e.ui.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        e.ui.step();
+        e.ui.event(eframe::egui::Event::Paste("https://gamebanana.com/mods/756293".into()));
+        e.wait_for("Optional GOLDEN GUN recolor for all Skins");
+        e.click("Optional GOLDEN GUN recolor for all Skins");
+        e.click("Save");
+        assert_eq!(e.message(), "The details of Shiv Resharpened are saved.");
+        // Now the app updates this file, and not the main file of the same page.
+        e.mock.zip(756_293, 1_999_999, "golden_gun_12.zip", &[("pak01_dir.vpk", &[("models/heroes_staging/shiv/part0.vmdl_c", b"new gun")])], "1.2", "Optional GOLDEN GUN recolor for all Skins", 1_799_000_000);
+        e.click("Update mods");
+        assert!(e.message().contains("1 mod updated."), "{}", e.message());
+        let new = fs::read(e.game.join("addons/pak02_dir.vpk")).unwrap();
+        assert!(new.ends_with(b"new gun"));
+    });
+}
+
+#[test]
+fn a_right_click_opens_the_menu_at_the_pointer() {
+    isolated("a_right_click_opens_the_menu_at_the_pointer", || {
+        let mut e = Env::new();
+        shiv(&mut e);
+        e.click("Installed");
+        let row = e.ui.query_all_by_label_contains("Shiv Resharpened\n").next().unwrap().rect();
+        for (x, inside) in [(row.left() + 40.0, true), (1120.0, false)] {
+            let at = eframe::egui::pos2(x, row.center().y);
+            e.ui.hover_at(at);
+            for pressed in [true, false] {
+                e.ui.event(eframe::egui::Event::PointerButton { pos: at, button: eframe::egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+            }
+            e.settle();
+            let item = e.ui.query_all_by_label("Edit details").next().unwrap().rect();
+            // It starts at the pointer, and near the edge it opens to the inside.
+            assert!(if inside { (item.left() - x).abs() < 20.0 } else { (item.right() - x).abs() < 20.0 }, "{item:?} {at:?}");
+            assert!(item.right() < 1180.0);
+            e.ui.key_press(Key::Escape);
+            e.settle();
+        }
+        // The button with the dots: the right edge of the menu is at the button.
+        e.click("More actions");
+        let item = e.ui.query_all_by_label("Edit details").next().unwrap().rect();
+        let dots = e.ui.query_all_by_label("More actions").next().unwrap().rect();
+        assert!((dots.right() - item.right()).abs() < 12.0 && item.left() < dots.left() - 150.0, "{item:?} {dots:?}");
     });
 }

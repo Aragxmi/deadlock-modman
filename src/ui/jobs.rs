@@ -5,9 +5,10 @@ use super::tasks::Lane;
 use super::widgets::{plural, size_text};
 use super::{App, restart_note};
 use crate::gamebanana::{ModCard, ModFile, PageId, Stop};
-use crate::library::Library;
+use crate::library::{Edit, Library, Place, Placed};
 use crate::share::Entry;
 use crate::service::{Installed, Package, Update, UpdateReport, card_of};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,8 +27,10 @@ pub struct Job {
     pub id: u64,
     name: String,
     pub file_id: u64,
-    /// The mod that gets the new files.
-    pub replace: Option<String>,
+    /// The name or the note of the file, to tell add-ons of one page apart.
+    label: String,
+    /// Where the files go in the list.
+    to: Place,
     /// Show the options again, also when the last choice is known.
     ask: bool,
     /// From an imported list: which files to install.
@@ -39,6 +42,10 @@ pub struct Job {
 }
 
 impl Job {
+    pub fn replaces(&self, id: &str) -> bool {
+        matches!(&self.to, Place::Replace(old) if old == id)
+    }
+
     pub fn active(&self) -> bool {
         self.stage != Stage::Waiting
     }
@@ -133,27 +140,22 @@ impl App {
         }
         let have: Vec<_> = self.snap.by_page(card.page).collect();
         let same = have.iter().find(|m| m.file_id == file.id).map(|m| m.id.clone());
-        if same.is_some() || have.is_empty() {
-            self.start_job(card, file, same, true);
+        if let Some(same) = same {
+            self.start_job(card, file, Place::Replace(same), true);
+        } else if have.is_empty() {
+            self.start_job(card, file, Place::End, true);
         } else {
-            let old = have.iter().find(|m| m.enabled).unwrap_or(&have[0]);
-            let label = |m: &crate::library::Mod| [m.option(), &m.version, &m.name].into_iter().find(|s| !s.is_empty()).unwrap_or_default().to_owned();
-            let dialog = Dialog::AlreadyHave {
-                have: have.iter().map(|m| label(m)).collect(),
-                old: (old.id.clone(), label(old)),
-                card: Box::new(card),
-                file: Box::new(file),
-            };
+            let dialog = Dialog::already_have(&self.snap, card, file);
             // A link from the browser can arrive while another question is open.
             self.ask_later(dialog);
         }
     }
 
-    pub fn start_job(&mut self, card: ModCard, file: ModFile, replace: Option<String>, ask: bool) -> u64 {
+    pub fn start_job(&mut self, card: ModCard, file: ModFile, to: Place, ask: bool) -> u64 {
         self.next_job += 1;
         let id = self.next_job;
         let cancelled = Arc::new(AtomicBool::new(false));
-        self.jobs.push(Job { id, name: card.name.clone(), file_id: file.id, replace, ask, entry: None, done: 0, total: 0, stage: Stage::Waiting, cancelled: cancelled.clone() });
+        self.jobs.push(Job { id, name: card.name.clone(), label: file.label().to_owned(), file_id: file.id, to, ask, entry: None, done: 0, total: 0, stage: Stage::Waiting, cancelled: cancelled.clone() });
         self.message = None;
         let (core, post) = (self.core.clone(), self.tasks.post());
         self.tasks.run(
@@ -191,7 +193,8 @@ impl App {
             return self.end_job(id);
         }
         let listed = job.entry.as_ref().and_then(|e| e.choose(&package.sets));
-        let last = listed.or_else(|| package.known_choice(job.replace.as_deref().and_then(|r| snap.find(r))));
+        let old = if let Place::Replace(id) = &job.to { snap.find(id) } else { None };
+        let last = listed.or_else(|| package.known_choice(old));
         match last {
             Some(chosen) if package.sets.len() == 1 || !job.ask => self.finish_install(id, package, chosen),
             last => {
@@ -207,10 +210,10 @@ impl App {
         let core = self.core.clone();
         let Some(job) = self.job(id) else { return };
         job.stage = Stage::Installing;
-        let replace = job.replace.clone();
+        let to = job.to.clone();
         self.tasks.run(
             Lane::Download,
-            move || core.install(&package, &chosen, replace.as_deref()),
+            move || core.install(&package, &chosen, &to),
             move |app, result| match result {
                 Ok(done) => app.installed_job(id, done),
                 Err(e) => app.job_failed(id, &e.0),
@@ -220,8 +223,8 @@ impl App {
 
     fn installed_job(&mut self, id: u64, done: Installed) {
         let Some(job) = self.job(id) else { return };
-        let replace = job.replace.clone();
-        if let Some(old) = &replace {
+        let (to, label) = (job.to.clone(), job.label.clone());
+        if let Place::Replace(old) = &to {
             self.updates.remove(old);
             if let Some(path) = self.snap.find(old).and_then(crate::library::thumb_path) {
                 self.images.forget(&super::images::Source::File(path));
@@ -231,9 +234,14 @@ impl App {
         in_batch |= self.import.as_mut().filter(|i| i.jobs.contains(&id)).map(|i| i.ok += 1).is_some();
         self.end_job(id);
         if !in_batch {
-            let what = if replace.is_some() { "is updated" } else { "is installed and on" };
+            let main = if let Place::Under(id) = &to { self.snap.find(id) } else { None };
+            let text = match (main, &to) {
+                (Some(main), _) => format!("{} is an add-on of {} now.", if done.name == main.name { &label } else { &done.name }, main.name),
+                (_, Place::Replace(_)) => format!("{} is updated.", done.name),
+                _ => format!("{} is installed and on.", done.name),
+            };
             let off = if done.turned_off.is_empty() { String::new() } else { format!(" The app turned off {}.", done.turned_off.join(", ")) };
-            self.files_work(|_| Ok(restart_note()), move |app, note| app.say(&format!("{} {what}.{off}{}", done.name, note.unwrap_or_default())));
+            self.files_work(|_| Ok(restart_note()), move |app, note| app.say(&format!("{text}{off}{}", note.unwrap_or_default())));
         }
     }
 
@@ -272,7 +280,7 @@ impl App {
         self.next_job += 1;
         let id = self.next_job;
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        self.jobs.push(Job { id, name, file_id: 0, replace: None, ask: true, entry: None, done: 0, total: 0, stage: Stage::Installing, cancelled: Arc::default() });
+        self.jobs.push(Job { id, label: name.clone(), name, file_id: 0, to: Place::End, ask: true, entry: None, done: 0, total: 0, stage: Stage::Installing, cancelled: Arc::default() });
         let core = self.core.clone();
         self.tasks.run(Lane::Download, move || core.open_local(&path), move |app, result| match result {
             Ok(package) => app.fetched(id, package),
@@ -289,7 +297,7 @@ impl App {
         self.tasks.run(Lane::Net, move || core.gb.page(page), move |app, result| match result {
             Err(e) => app.say_problem(&e.0),
             Ok(p) => match p.files.iter().find(|f| f.id == file_id).cloned() {
-                Some(file) => drop(app.start_job(p.card, file, Some(id), false)),
+                Some(file) => drop(app.start_job(p.card, file, Place::Replace(id), false)),
                 None => {
                     app.open_mod(page, None, false);
                     app.say("The installed file is not on the page any more. Choose one of the current files.");
@@ -370,8 +378,8 @@ impl App {
         if !file.version.is_empty() {
             card.version.clone_from(&file.version);
         }
-        let id = m.id.clone();
-        Some(self.start_job(card, file, Some(id), false))
+        let to = Place::Replace(m.id.clone());
+        Some(self.start_job(card, file, to, false))
     }
 
     fn finish_batch(&mut self) {
@@ -401,7 +409,7 @@ impl App {
     /// The "Update" or "Choose update" button of one mod.
     pub fn update_one(&mut self, id: &str) {
         let Some(u) = self.updates.get(id).cloned() else { return };
-        if self.jobs.iter().any(|j| j.replace.as_deref() == Some(id)) {
+        if self.jobs.iter().any(|j| j.replaces(id)) {
             return;
         }
         match u.pick.clone() {
@@ -485,7 +493,7 @@ impl App {
                 if let Some(listed) = import.list.iter_mut().find(|l| **l == e) {
                     listed.file = file.id;
                 }
-                let again = self.snap.mods.iter().find(|m| e.is(m) && m.missing()).map(|m| m.id.clone());
+                let again = self.snap.mods.iter().find(|m| e.is(m) && m.missing()).map_or(Place::End, |m| Place::Replace(m.id.clone()));
                 let id = self.start_job(card, file, again, false);
                 if let Some(job) = self.job(id) {
                     job.entry = Some(e);
@@ -505,7 +513,15 @@ impl App {
     fn finish_import(&mut self) {
         let Some(import) = self.import.take_if(|i| i.reading.is_none() && i.jobs.is_empty()) else { return };
         let mods = &self.snap.mods;
-        let order: Vec<(String, bool)> = import.list.iter().filter_map(|e| mods.iter().find(|m| e.is(m)).map(|m| (m.id.clone(), e.on))).collect();
+        let found: Vec<Option<&crate::library::Mod>> = import.list.iter().map(|e| mods.iter().find(|m| e.is(m))).collect();
+        // A list without groups must not take the groups of the user apart.
+        let groups = import.list.iter().any(|e| e.main.is_some());
+        let main_of = |e: &Entry| e.main.and_then(|i| *found.get(i)?).map(|m| m.id.clone()).unwrap_or_default();
+        let place = |(e, m): (&Entry, &Option<&crate::library::Mod>)| {
+            let m = (*m)?;
+            Some(Placed { id: m.id.clone(), on: e.on, parent: groups.then(|| main_of(e)), off: e.switched_off(m) })
+        };
+        let order: Vec<Placed> = import.list.iter().zip(&found).filter_map(place).collect();
         let had = order.len().saturating_sub(import.ok);
         self.files_work(
             move |core| {
@@ -531,61 +547,124 @@ impl App {
         );
     }
 
-    // Changes to one mod
+    // Changes to mods
 
-    pub fn toggle(&mut self, id: &str, on: bool) {
-        let Some(m) = Arc::make_mut(&mut self.snap).mods.iter_mut().find(|m| m.id == id) else { return };
-        m.enabled = on; // move the bolt at once
-        let (name, option, id) = (m.name.clone(), m.option().to_owned(), id.to_owned());
+    /// Turn mods on or off.
+    pub fn turn(&mut self, ids: Vec<String>, on: bool) {
+        // Move the bolts at once.
+        for m in Arc::make_mut(&mut self.snap).mods.iter_mut().filter(|m| ids.contains(&m.id)) {
+            m.enabled = on;
+        }
+        let what = match &ids[..] {
+            [] => return,
+            [id] => match self.snap.find(id) {
+                Some(m) => (self.snap.label(m).to_owned(), "is", self.snap.find(&m.parent).filter(|main| on && !main.enabled).map(|main| main.name.clone())),
+                None => return,
+            },
+            _ => (plural(ids.len(), "mod"), "are", None),
+        };
         self.library_work(
-            move |l| l.set_enabled(&id, on).map(|off| (off, restart_note())),
+            move |l| l.set_enabled(&ids, on).map(|off| (off, restart_note())),
             move |app, (off, note)| {
-                let state = if on { "on" } else { "off" };
-                app.say(&match off.is_empty() {
-                    true => format!("{name} is {state}.{note}"),
-                    false => format!("{option} is on. The app turned off {}.{note}", off.join(", ")),
-                });
+                let (name, verb, main) = what;
+                let mut text = format!("{name} {verb} {}.", if on { "on" } else { "off" });
+                if let Some(main) = main {
+                    text += &format!(" It loads when {main} is on.");
+                }
+                if !off.is_empty() {
+                    text += &format!(" The app turned off {}.", off.join(", "));
+                }
+                app.say(&(text + note));
             },
         );
     }
 
-    pub fn set_order(&mut self, order: Vec<String>) {
-        let snap = Arc::make_mut(&mut self.snap);
-        snap.mods.sort_by_key(|m| order.iter().position(|id| *id == m.id));
-        self.library_work(move |l| l.reorder(&order).map(|()| restart_note()), |app, note| app.say(&format!("The new order is saved.{note}")));
+    /// Turn one VPK file of a mod on or off.
+    pub fn turn_file(&mut self, id: String, file: usize, on: bool) {
+        let Some(pak) = Arc::make_mut(&mut self.snap).mods.iter_mut().find(|m| m.id == id).and_then(|m| m.paks.get_mut(file)) else { return };
+        pak.off = !on;
+        let name = pak.name.clone();
+        self.library_work(
+            move |l| l.set_file_on(&id, file, on).map(|()| restart_note()),
+            move |app, note| app.say(&format!("{name} is {}.{note}", if on { "on" } else { "off" })),
+        );
     }
 
-    pub fn move_mod(&mut self, id: &str, to: usize) {
-        let mut order: Vec<String> = self.snap.mods.iter().map(|m| m.id.clone()).filter(|m| m != id).collect();
-        order.insert(to.min(order.len()), id.to_owned());
-        self.set_order(order);
+    /// Move mods to a place in the list. With a parent they become its add-ons.
+    pub fn move_mods(&mut self, ids: Vec<String>, parent: String, before: Option<String>) {
+        let old: Vec<(String, String)> = self.snap.mods.iter().map(|m| (m.id.clone(), m.parent.clone())).collect();
+        let names: HashMap<String, String> = ids.iter().filter_map(|id| self.snap.find(id)).map(|m| (m.id.clone(), self.snap.label(m).to_owned())).collect();
+        crate::library::place(&mut Arc::make_mut(&mut self.snap).mods, &ids, &parent, before.as_deref());
+        let changed: Vec<String> = ids.iter().filter(|id| old.iter().any(|o| o.0 == **id && self.snap.find(id).is_some_and(|m| m.parent != o.1))).cloned().collect();
+        if changed.is_empty() && old.iter().map(|o| &o.0).eq(self.snap.mods.iter().map(|m| &m.id)) {
+            return;
+        }
+        let what = if changed.len() == 1 { names.get(&changed[0]).cloned().unwrap_or_default() } else { plural(changed.len(), "mod") };
+        let verb = if changed.len() == 1 { "is" } else { "are" };
+        let text = match self.snap.find(&parent) {
+            _ if changed.is_empty() => "The new order is saved.".to_owned(),
+            Some(main) => format!("{what} {verb} {} of {} now.", if changed.len() == 1 { "an add-on" } else { "add-ons" }, main.name),
+            None => format!("{what} {verb} not an add-on any more."),
+        };
+        self.library_work(move |l| l.move_to(&ids, &parent, before.as_deref()).map(|()| restart_note()), move |app, note| app.say(&(text + note)));
     }
 
-    pub fn remove(&mut self, id: String, name: String) {
-        self.updates.remove(&id);
-        self.library_work(move |l: &mut Library| l.remove(&id), move |app, ()| app.say(&format!("{name} is removed.")));
+    /// Move one mod between its neighbours: -1 is up, 1 is down. None is the top.
+    pub fn move_step(&mut self, id: &str, by: Option<i32>) {
+        let Some(m) = self.snap.find(id) else { return };
+        let near: Vec<&str> = self.snap.mods.iter().filter(|x| x.parent == m.parent).map(|x| x.id.as_str()).collect();
+        let at = near.iter().position(|x| *x == id).unwrap_or(0);
+        let before = match by {
+            None => near.first(),
+            Some(-1) => near.get(at.saturating_sub(1)),
+            Some(_) => near.get(at + 2),
+        };
+        let (before, parent) = (before.map(|b| (*b).to_owned()), m.parent.clone());
+        if before.as_deref() != Some(id) {
+            self.move_mods(vec![id.to_owned()], parent, before);
+        }
     }
 
-    pub fn identify(&mut self, id: String, page: PageId) {
+    pub fn fold(&mut self, id: String, folded: bool) {
+        if let Some(m) = Arc::make_mut(&mut self.snap).mods.iter_mut().find(|m| m.id == id) {
+            m.folded = folded;
+        }
+        self.library_work(move |l| l.set_folded(&id, folded), |_, ()| {});
+    }
+
+    pub fn remove(&mut self, ids: Vec<String>, add_ons: bool, what: String) {
+        self.updates.retain(|id, _| !ids.contains(id));
+        self.installed.selected.retain(|id| !ids.contains(id));
+        let verb = if ids.len() == 1 { "is" } else { "are" };
+        self.library_work(move |l: &mut Library| l.remove(&ids, add_ons), move |app, ()| app.say(&format!("{what} {verb} removed.")));
+    }
+
+    /// Read a page for the dialog with the details of a mod.
+    pub fn read_page(&mut self, id: String, page: PageId) {
         let core = self.core.clone();
         self.tasks.run(
             Lane::Net,
             move || {
                 let p = core.gb.page(page)?;
                 let thumb = Some(&p.card.thumb).filter(|t| !t.is_empty()).and_then(|t| core.gb.image(t).ok());
-                Ok((p.card, thumb))
+                Ok((p.card, p.files, thumb))
             },
-            move |app, result: crate::Result<_>| match result {
-                Err(e) => app.say_problem(&e.0),
-                Ok((card, thumb)) => {
-                    let say = format!("The mod is now linked to {}.", card.name);
-                    if let Some(path) = app.snap.find(&id).and_then(crate::library::thumb_path) {
-                        app.images.forget(&super::images::Source::File(path));
-                    }
-                    app.library_work(move |l| l.identify(&id, &card, thumb.as_deref()), move |app, ()| app.say(&say));
+            move |app, result: crate::Result<_>| {
+                let snap = app.snap.clone();
+                if let (Some(Dialog::Edit(form)), Some(m)) = (&mut app.dialog, snap.find(&id)) {
+                    form.page_read(m, page, result);
                 }
             },
         );
+    }
+
+    pub fn save_details(&mut self, id: String, edit: Edit) {
+        if let Some(path) = self.snap.find(&id).and_then(crate::library::thumb_path) {
+            self.images.forget(&super::images::Source::File(path));
+        }
+        self.updates.remove(&id);
+        let say = format!("The details of {} are saved.", edit.name.trim());
+        self.library_work(move |l| l.edit(&id, &edit), move |app, ()| app.say(&say));
     }
 
     /// Close the question of a job, and stop the job.

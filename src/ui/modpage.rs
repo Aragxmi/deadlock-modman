@@ -475,6 +475,9 @@ impl App {
     // Comments
 
     fn comments(&mut self, ui: &mut Ui, v: &mut View, c: &mut Clicked) {
+        if v.problem.is_some() && v.list.items.is_empty() {
+            return; // the page is gone, and the text at the top says so
+        }
         let title = heading(ui, "Comments", 25.0);
         if v.to_comments > 0 && !v.loading && (v.list.pages > 0 || v.list.problem.is_some()) {
             ui.scroll_to_rect_animation(title.rect, Some(Align::Min), egui::style::ScrollAnimation::none());

@@ -76,7 +76,7 @@ impl State {
 }
 
 /// A list of choices. Returns true if the user picked another one.
-fn choice<T: PartialEq + Clone>(ui: &mut Ui, id: &str, name: &str, value: &mut T, shown: &str, width: f32, items: impl Iterator<Item = (T, String)>) -> bool {
+pub fn choice<T: PartialEq + Clone>(ui: &mut Ui, id: &str, name: &str, value: &mut T, shown: &str, width: f32, items: impl Iterator<Item = (T, String)>) -> bool {
     let old = value.clone();
     // The box cuts its text only at the edge of its own space.
     ui.allocate_ui_with_layout(vec2(width, BUTTON_HEIGHT), Layout::left_to_right(Align::Center), |ui| {
@@ -155,7 +155,10 @@ impl App {
         if let Some(at) = self.browse.typed {
             match Duration::from_millis(450).checked_sub(at.elapsed()) {
                 Some(left) => ui.ctx().request_repaint_after(left),
-                None => self.reload_browse(),
+                None => match parse_link(&self.browse.search) {
+                    Some(link) => self.open_pasted(link),
+                    None => self.reload_browse(),
+                },
             }
         }
         egui::Frame::new().inner_margin(Margin { left: 16, right: 4, top: 14, bottom: 0 }).show(ui, |ui| {
@@ -222,14 +225,19 @@ impl App {
                 self.load_categories(SKINS);
             }
         }
-        // A pasted link opens at once.
-        if let Some(link) = parse_link(&self.browse.search) {
-            self.browse.search.clear();
-            self.browse.typed = None;
-            self.open_link(link);
+        // A link opens with Enter, or when the user stops typing.
+        if let Some(link) = parse_link(&self.browse.search).filter(|_| reload) {
+            self.open_pasted(link);
         } else if reload || kind_changed || category_changed {
             self.reload_browse();
         }
+    }
+
+    fn open_pasted(&mut self, link: (crate::gamebanana::PageId, Option<u64>)) {
+        self.browse.search.clear();
+        self.browse.typed = None;
+        self.reload_browse();
+        self.open_link(link);
     }
 
     fn browse_status(&mut self, ui: &mut Ui) {

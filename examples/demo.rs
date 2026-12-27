@@ -6,6 +6,7 @@ mod common;
 
 use common::{Mock, make_game};
 use deadbolt::gamebanana::{Model, PageId, Stop};
+use deadbolt::library::Place;
 use deadbolt::service::Core;
 use std::sync::atomic::AtomicBool;
 
@@ -30,13 +31,48 @@ fn main() {
             Err(Stop::Failed(e)) => panic!("{e}"),
             Err(Stop::Cancelled) => return,
         };
-        core.install(&package, &package.suggestion(), None).unwrap();
+        core.install(&package, &package.suggestion(), &Place::End).unwrap();
         if !on {
             let last = core.snapshot().mods.last().unwrap().id.clone();
-            core.with_library(|l| l.set_enabled(&last, false)).unwrap();
+            core.with_library(|l| l.set_enabled(&[last], false)).unwrap();
         }
     }
     deadbolt::vpk::write_for_tests(&game.join("addons/pak40_dir.vpk"), &[("models/heroes_staging/yamato/x.vmdl_c", b"?")], None);
+    // A main file with optional files, as on many pages.
+    let parts: Vec<String> = (0..10).map(|i| format!("models/heroes_staging/shiv/part{i}.vmdl_c")).collect();
+    mock.add("Mod", 756_293, "Shiv Resharpened (NEW STYLE)", "PloobisMDL", 33295, 33323, "1.1", "show");
+    let mut main = String::new();
+    for (file, name, n, about, extra) in [
+        (1_933_454, "shiv_resharpened_v1_1.zip", 10, "Shiv model + Default Textures + Anims", None),
+        (1_933_453, "shiv_no_anims_v1_1.zip", 9, "NO ANIMS + Shiv model + Default Textures", None),
+        (1_933_346, "fenmores_roar.zip", 4, "Optional BLACK + WHITE recolor", None),
+        (1_933_347, "fine_shade_of_purple.zip", 3, "Optional PURPLE + GOLD recolor + Shoutout FineOkay", Some(true)),
+        (1_944_540, "golden_gun_11.zip", 1, "Optional GOLDEN GUN recolor for all Skins", Some(true)),
+        (1_933_338, "experimental_quick_melee.zip", 1, "OPTIONAL Quick Melee Anims", Some(false)),
+    ] {
+        let files: Vec<(&str, &[u8])> = parts[..n].iter().map(|f| (f.as_str(), name.as_bytes())).collect();
+        mock.zip(756_293, file, name, &[("pak01_dir.vpk", &files)], "1.1", about, now - 12 * day);
+        if file == 1_933_454 || extra.is_some() {
+            let p = core.gb.page(PageId { model: Model::Mod, id: 756_293 }).unwrap();
+            let f = p.files.iter().find(|f| f.id == file).unwrap().clone();
+            let package = core.fetch(p.card, f, &|_, _| {}, &AtomicBool::new(false)).ok().unwrap();
+            let to = if main.is_empty() { Place::End } else { Place::Under(main.clone()) };
+            core.install(&package, &[0], &to).unwrap();
+            let mods = core.snapshot().mods;
+            if main.is_empty() {
+                main = mods.last().unwrap().id.clone();
+            } else if extra == Some(false) {
+                let id = mods.iter().find(|m| m.file_id == file).unwrap().id.clone();
+                core.with_library(|l| l.set_enabled(&[id], false)).unwrap();
+            }
+        }
+    }
+    let sound = core.snapshot().mods.iter().find(|m| m.mod_id == 700_002).unwrap().id.clone();
+    let top = core.snapshot().mods[0].id.clone();
+    core.with_library(|l| {
+        l.move_to(&[main.clone()], "", Some(&top))?;
+        l.move_to(&[sound], &main, None)
+    }).unwrap();
     // A new version for one mod, and a page with real talk.
     mock.archive_files(700_001);
     mock.zip(700_001, 3_100_000, "mod_1_new.zip", &[("pak20_dir.vpk", &[("models/heroes_staging/haze/1.vmdl_c", b"new")])], "1.1", "", now - 2 * day);

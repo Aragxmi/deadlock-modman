@@ -4,6 +4,10 @@
 //! A lower number wins when two mods change the same thing. Disabled mods live in
 //! citadel/addons/disabled, where the game does not look. The metadata lives in
 //! library.json in the user's data folder.
+//!
+//! A mod can have add-ons, for example a recolor or a sound file. In the list they
+//! follow their main mod. For the game they come before it, so they win. An add-on
+//! loads only while its main mod is on.
 
 use crate::archive::{VpkSet, group_vpks, split_part};
 use crate::config::{data_dir, write_atomic, write_json};
@@ -37,6 +41,8 @@ pub struct Pak {
     pub mtime: i64,
     pub sha256: String,
     pub missing: bool,
+    /// The user turned off this one file of the mod.
+    pub off: bool,
 }
 
 impl Pak {
@@ -107,6 +113,12 @@ pub struct Mod {
     pub thumb: String,
     pub installed_at: i64,
     pub updated_at: i64,
+    /// The id of the main mod. Empty if this is not an add-on.
+    pub parent: String,
+    /// Hide the add-ons in the list.
+    pub folded: bool,
+    /// The user wrote the name, so an update must not change it.
+    pub own_name: bool,
 }
 
 impl Mod {
@@ -120,6 +132,11 @@ impl Mod {
 
     pub fn size(&self) -> u64 {
         self.paks.iter().map(|p| p.size).sum()
+    }
+
+    /// The files that the game gets while the mod is on.
+    pub fn active(&self) -> impl Iterator<Item = &Pak> {
+        self.paks.iter().filter(|p| !p.missing && !p.off)
     }
 
     pub fn slots(&self) -> impl Iterator<Item = usize> + '_ {
@@ -140,7 +157,9 @@ impl Mod {
     }
 
     fn set_metadata(&mut self, card: &ModCard, file: Option<&ModFile>) {
-        self.name = card.name.clone();
+        if !self.own_name {
+            self.name = card.name.clone();
+        }
         if card.page.id > 0 {
             self.model = card.page.model.name().into();
             self.mod_id = card.page.id;
@@ -160,6 +179,109 @@ impl Mod {
             self.md5 = f.md5.clone();
         }
     }
+}
+
+/// Where a new mod goes in the list.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Place {
+    #[default]
+    End,
+    Replace(String),
+    /// Add-on of this mod.
+    Under(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum PageEdit {
+    Keep,
+    /// The mod has no page.
+    Remove,
+    /// The GameBanana page, and which of its files this is. None: the user does not know.
+    Set(Box<ModCard>, Option<ModFile>),
+}
+
+/// New details for a mod, from the user.
+#[derive(Debug, Clone)]
+pub struct Edit {
+    pub name: String,
+    pub author: String,
+    pub version: String,
+    pub page: PageEdit,
+    pub thumb: Option<Vec<u8>>,
+}
+
+/// One mod of an imported list.
+#[derive(Debug, Clone, Default)]
+pub struct Placed {
+    pub id: String,
+    pub on: bool,
+    /// The main mod, or an empty text for the top level. None: the list does not say it.
+    pub parent: Option<String>,
+    /// For each file of the mod: is it off?
+    pub off: Vec<bool>,
+}
+
+// The order of the mods. These work on a plain list, so that the interface can use them too.
+
+/// Is the mod on, and its main mod too?
+pub fn is_on(mods: &[Mod], m: &Mod) -> bool {
+    m.enabled && (m.parent.is_empty() || mods.iter().find(|p| p.id == m.parent).is_none_or(|p| p.enabled))
+}
+
+/// The order for the game: each add-on comes before its main mod.
+fn load_order(mods: &[Mod]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(mods.len());
+    for (i, main) in mods.iter().enumerate().filter(|(_, m)| m.parent.is_empty()) {
+        out.extend((0..mods.len()).filter(|c| mods[*c].parent == main.id));
+        out.push(i);
+    }
+    out
+}
+
+/// Put each add-on after its main mod, and repair links that make no sense.
+pub fn tidy(mods: &mut [Mod]) {
+    let up: HashMap<String, String> = mods.iter().map(|m| (m.id.clone(), m.parent.clone())).collect();
+    for m in mods.iter_mut() {
+        // An add-on of an add-on belongs to the main mod. A lost main mod or a circle gives none.
+        let mut main = std::mem::take(&mut m.parent);
+        for _ in 0..up.len() {
+            match up.get(&main) {
+                Some(next) if next.is_empty() => {
+                    m.parent = main;
+                    break;
+                }
+                Some(next) => main.clone_from(next),
+                None => break,
+            }
+        }
+        // A mod with all files off is off.
+        if !m.paks.is_empty() && m.paks.iter().all(|p| p.off) {
+            m.enabled = false;
+            m.paks.iter_mut().for_each(|p| p.off = false);
+        }
+    }
+    let at: HashMap<String, usize> = mods.iter().enumerate().map(|(i, m)| (m.id.clone(), i)).collect();
+    mods.sort_by_key(|m| {
+        let own = at[&m.id];
+        if m.parent.is_empty() { (own, 0) } else { (at[&m.parent], own + 1) }
+    });
+}
+
+/// Move mods. With a parent they become its add-ons, else they go to the top level.
+/// They land before the given mod, or at the end.
+pub fn place(mods: &mut Vec<Mod>, ids: &[String], parent: &str, before: Option<&str>) {
+    let main = mods.iter().find(|m| m.id == parent).map_or("", |m| if m.parent.is_empty() { &m.id } else { &m.parent }).to_owned();
+    if ids.contains(&main) {
+        return;
+    }
+    let (mut moved, mut rest): (Vec<Mod>, Vec<Mod>) = mods.drain(..).partition(|m| ids.contains(&m.id));
+    for m in &mut moved {
+        m.parent.clone_from(&main);
+    }
+    let at = before.and_then(|b| rest.iter().position(|m| m.id == b)).unwrap_or(rest.len());
+    rest.splice(at..at, moved);
+    *mods = rest;
+    tidy(mods);
 }
 
 #[derive(Serialize, Deserialize)]
@@ -322,6 +444,7 @@ impl Library {
             match serde_json::from_slice::<Saved>(&raw) {
                 Ok(saved) => {
                     self.mods = saved.mods;
+                    tidy(&mut self.mods);
                     return;
                 }
                 Err(e) => {
@@ -338,7 +461,7 @@ impl Library {
         if let Some(old) = fs::read(self.db()).ok().filter(|raw| serde_json::from_slice::<Saved>(raw).is_ok()) {
             let _ = write_atomic(&self.db().with_extension("bak"), &old, None);
         }
-        let saved = Saved { version: 2, mods: self.mods.clone() };
+        let saved = Saved { version: 3, mods: self.mods.clone() };
         write_json(&self.db(), &saved).map_err(|e| err!("The list of mods could not be saved: {}.", io_reason(&e)))
     }
 
@@ -385,8 +508,14 @@ impl Library {
                 .map(|(k, _)| k.clone());
             match hit.and_then(|k| on_disk.remove(&k)) {
                 Some(set) => {
-                    self.mods[m].paks[p].point_to(&set, &addons);
-                    self.mods[m].enabled = self.mods[m].paks[p].slot().is_some();
+                    let md = &mut self.mods[m];
+                    md.paks[p].point_to(&set, &addons);
+                    // Moved by hand into or out of the folder of the game.
+                    let on = md.paks[p].slot().is_some();
+                    if md.paks.len() > 1 {
+                        md.paks[p].off = !on;
+                    }
+                    md.enabled = on || md.paks.len() > 1 && md.enabled;
                 }
                 None => self.mods[m].paks[p].missing = true,
             }
@@ -411,9 +540,10 @@ impl Library {
         new.sort_by_key(|m| (m.paks[0].slot().unwrap_or(1000), m.name.clone()));
         for md in new {
             let slot = md.paks[0].slot().unwrap_or(1000);
-            let at = self.mods.iter().position(|m| m.slots().min().is_some_and(|s| s > slot)).unwrap_or(self.mods.len());
+            let at = self.mods.iter().position(|m| m.parent.is_empty() && m.slots().min().is_some_and(|s| s > slot)).unwrap_or(self.mods.len());
             self.mods.insert(at, md);
         }
+        tidy(&mut self.mods);
         let changed = self.mods != before;
         if changed {
             self.save()?;
@@ -426,12 +556,15 @@ impl Library {
     /// Rename files so that they match the list: order and on/off.
     pub fn apply(&mut self) -> Result<()> {
         let addons = self.addons();
+        tidy(&mut self.mods);
         let mut slot = 0;
         let mut plan: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut mods = self.mods.clone();
-        for md in &mut mods {
+        for at in load_order(&self.mods) {
+            let on = is_on(&self.mods, &self.mods[at]);
+            let md = &mut mods[at];
             for (i, pak) in md.paks.iter_mut().enumerate().filter(|(_, p)| !p.missing) {
-                let stem = if md.enabled {
+                let stem = if on && !pak.off {
                     slot += 1;
                     format!("pak{slot:02}")
                 } else if pak.stem.starts_with("disabled/") {
@@ -526,32 +659,44 @@ impl Library {
     // Actions
 
     /// Fails if the new files do not fit in the 99 names that the game loads.
-    pub fn check_room(&self, new: usize, replace: Option<&str>) -> Result<()> {
-        if let Some(id) = replace
-            && !self.get(id)?.enabled {
-                return Ok(());
-            }
-        let used: usize = self.mods.iter().filter(|m| m.enabled && Some(m.id.as_str()) != replace).map(|m| m.paks.len()).sum();
+    pub fn check_room(&self, new: usize, to: &Place) -> Result<()> {
+        if let Place::Replace(id) | Place::Under(id) = to
+            && !is_on(&self.mods, self.get(id)?)
+        {
+            return Ok(());
+        }
+        let used: usize = self.mods.iter().filter(|m| is_on(&self.mods, m) && *to != Place::Replace(m.id.clone())).map(|m| m.active().count()).sum();
         if used + new > MAX_PAKS { Err(too_many()) } else { Ok(()) }
     }
 
-    /// Put copied files in the list. With replace, keep its place in the order.
+    /// Put copied files in the list. A mod that is replaced keeps its place and its add-ons.
     /// Returns the id, and the other options that this turned off.
-    pub fn add(&mut self, card: &ModCard, file: &ModFile, mut staged: Staged, thumb: Option<&[u8]>, replace: Option<&str>) -> Result<(String, Vec<String>)> {
-        self.check_room(staged.paks.len(), replace)?;
+    pub fn add(&mut self, card: &ModCard, file: &ModFile, mut staged: Staged, thumb: Option<&[u8]>, to: &Place) -> Result<(String, Vec<String>)> {
+        self.check_room(staged.paks.len(), to)?;
         let failed = |e: std::io::Error| err!("The mod could not be copied to the addons folder: {}.", io_reason(&e));
         for (part, target) in &staged.files {
             fs::rename(part, target).map_err(failed)?;
         }
-        let paks = std::mem::take(&mut staged.paks);
-        let (at, old) = match replace {
-            Some(id) => {
+        let mut paks = std::mem::take(&mut staged.paks);
+        let (at, old) = match to {
+            Place::Replace(id) => {
                 let at = self.at(id)?;
+                for pak in &mut paks {
+                    pak.off = self.mods[at].paks.iter().any(|o| o.off && o.name.eq_ignore_ascii_case(&pak.name));
+                }
                 (at, std::mem::replace(&mut self.mods[at].paks, paks))
             }
-            None => {
-                self.mods.push(Mod { id: new_id(), enabled: true, installed_at: now(), paks, ..Mod::default() });
-                (self.mods.len() - 1, Vec::new())
+            Place::End | Place::Under(_) => {
+                let mut md = Mod { id: new_id(), enabled: true, installed_at: now(), paks, ..Mod::default() };
+                let mut at = self.mods.len();
+                if let Place::Under(id) = to {
+                    let main = self.get(id)?;
+                    md.parent = if main.parent.is_empty() { main.id.clone() } else { main.parent.clone() };
+                    // The newest add-on goes to the top of the group, so that it wins.
+                    at = self.at(&md.parent)? + 1;
+                }
+                self.mods.insert(at, md);
+                (at, Vec::new())
             }
         };
         let md = &mut self.mods[at];
@@ -561,11 +706,7 @@ impl Library {
         self.save_thumb(at, thumb);
         self.save()?;
         self.delete_files(&old);
-        let off = if self.mods[at].enabled { self.rivals(at) } else { Vec::new() };
-        let names = off.iter().map(|i| self.mods[*i].option().to_owned()).collect();
-        for i in off {
-            self.mods[i].enabled = false;
-        }
+        let names = self.turn_off_rivals(at);
         self.apply()?;
         Ok((id, names))
     }
@@ -586,34 +727,68 @@ impl Library {
     }
 
     /// Put the mods of an imported list first, in its order, and turn each one on or off.
-    pub fn arrange(&mut self, list: &[(String, bool)], others_off: bool) -> Result<()> {
+    pub fn arrange(&mut self, list: &[Placed], others_off: bool) -> Result<()> {
         let before = self.mods.clone();
-        let place = |m: &Mod| list.iter().position(|(id, _)| *id == m.id);
-        self.mods.sort_by_key(|m| place(m).unwrap_or(usize::MAX));
-        for at in 0..self.mods.len() {
-            match place(&self.mods[at]) {
-                Some(i) => self.mods[at].enabled = list[i].1,
-                None if others_off => self.mods[at].enabled = false,
-                None => {}
+        let at = |m: &Mod| list.iter().position(|p| p.id == m.id);
+        self.mods.sort_by_key(|m| at(m).unwrap_or(usize::MAX));
+        for i in 0..self.mods.len() {
+            let Some(p) = at(&self.mods[i]) else {
+                // An add-on of a listed mod follows its main mod.
+                self.mods[i].enabled &= !others_off;
+                continue;
+            };
+            let md = &mut self.mods[i];
+            md.enabled = list[p].on;
+            if let Some(parent) = &list[p].parent {
+                md.parent.clone_from(parent);
+            }
+            if list[p].off.len() == md.paks.len() {
+                md.paks.iter_mut().zip(&list[p].off).for_each(|(pak, off)| pak.off = *off);
             }
         }
+        tidy(&mut self.mods);
         // Two options of one page cannot be on together. The one from the list stays.
         for at in 0..self.mods.len() {
-            if self.mods[at].enabled {
-                for other in self.rivals(at) {
-                    self.mods[other].enabled = false;
-                }
-            }
+            self.turn_off_rivals(at);
         }
         self.apply().inspect_err(|_| self.mods = before)
     }
 
-    /// Attach a GameBanana page to a mod that was found in the folder.
-    pub fn identify(&mut self, id: &str, card: &ModCard, thumb: Option<&[u8]>) -> Result<()> {
+    /// Save new details. The user can do this as often as they want.
+    pub fn edit(&mut self, id: &str, edit: &Edit) -> Result<()> {
         let at = self.at(id)?;
-        self.mods[at].set_metadata(card, None);
-        self.mods[at].version.clear(); // the page's version may not be the installed one
-        self.save_thumb(at, thumb);
+        let md = &mut self.mods[at];
+        let old_name = md.name.clone();
+        let mut known = if md.own_name { String::new() } else { old_name };
+        if matches!(edit.page, PageEdit::Remove | PageEdit::Set(_, None)) {
+            if md.file_id > 0 {
+                md.file_name.clear();
+            }
+            (md.file_id, md.file_added) = (0, 0);
+            md.file_description.clear();
+            md.md5.clear();
+        }
+        match &edit.page {
+            PageEdit::Keep => {}
+            PageEdit::Remove => {
+                md.mod_id = 0;
+                md.mature = false;
+                for s in [&mut md.model, &mut md.url, &mut md.author_url, &mut md.category, &mut md.subcategory, &mut md.thumb] {
+                    s.clear();
+                }
+            }
+            PageEdit::Set(card, file) => {
+                md.set_metadata(card, file.as_ref());
+                known.clone_from(&card.name);
+            }
+        }
+        if !edit.name.trim().is_empty() {
+            edit.name.trim().clone_into(&mut md.name);
+        }
+        md.own_name = md.mod_id > 0 && md.name != known;
+        edit.author.trim().clone_into(&mut md.author);
+        edit.version.trim().clone_into(&mut md.version);
+        self.save_thumb(at, edit.thumb.as_deref());
         self.save()
     }
 
@@ -627,58 +802,106 @@ impl Library {
         }
     }
 
-    pub fn remove(&mut self, id: &str) -> Result<()> {
-        let md = self.mods.remove(self.at(id)?);
-        self.delete_files(&md.paks);
-        if let Some(thumb) = thumb_path(&md) {
-            let _ = fs::remove_file(thumb);
+    /// Delete mods. Their add-ons go too, or they become normal mods.
+    pub fn remove(&mut self, ids: &[String], add_ons: bool) -> Result<()> {
+        let gone = |m: &Mod| ids.contains(&m.id) || add_ons && ids.contains(&m.parent);
+        let (gone, rest): (Vec<Mod>, Vec<Mod>) = std::mem::take(&mut self.mods).into_iter().partition(gone);
+        self.mods = rest;
+        for md in &gone {
+            self.delete_files(&md.paks);
+            if let Some(thumb) = thumb_path(md) {
+                let _ = fs::remove_file(thumb);
+            }
         }
+        tidy(&mut self.mods);
         self.save()?;
         self.apply()
     }
 
-    /// Turn a mod on or off. Returns the other options that this turned off.
-    pub fn set_enabled(&mut self, id: &str, on: bool) -> Result<Vec<String>> {
+    /// Change the list, then rename the files. If that fails, the old list comes back.
+    fn change<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let before = self.mods.clone();
+        work(self).and_then(|out| self.apply().map(|()| out)).inspect_err(|_| self.mods = before)
+    }
+
+    /// Turn mods on or off. Returns the other options that this turned off.
+    pub fn set_enabled(&mut self, ids: &[String], on: bool) -> Result<Vec<String>> {
+        self.change(|l| {
+            let places = ids.iter().map(|id| l.at(id)).collect::<Result<Vec<_>>>()?;
+            for at in &places {
+                l.mods[*at].enabled = on;
+            }
+            // If two options are turned on together, the higher one stays on.
+            Ok((0..l.mods.len()).filter(|at| on && places.contains(at)).flat_map(|at| l.turn_off_rivals(at)).collect())
+        })
+    }
+
+    /// Turn one file of a mod on or off.
+    pub fn set_file_on(&mut self, id: &str, file: usize, on: bool) -> Result<()> {
+        self.change(|l| {
+            let at = l.at(id)?;
+            let md = &mut l.mods[at];
+            if let Some(pak) = md.paks.get_mut(file) {
+                pak.off = !on;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn move_to(&mut self, ids: &[String], parent: &str, before: Option<&str>) -> Result<()> {
+        self.change(|l| {
+            place(&mut l.mods, ids, parent, before);
+            Ok(())
+        })
+    }
+
+    pub fn set_folded(&mut self, id: &str, folded: bool) -> Result<()> {
         let at = self.at(id)?;
-        let before = self.mods.clone();
-        let off = if on { self.rivals(at) } else { Vec::new() };
-        self.mods[at].enabled = on;
-        for i in &off {
-            self.mods[*i].enabled = false;
-        }
-        if let Err(e) = self.apply() {
-            self.mods = before;
-            return Err(e);
-        }
-        Ok(off.into_iter().map(|i| self.mods[i].option().to_owned()).collect())
+        self.mods[at].folded = folded;
+        self.save()
     }
 
-    pub fn reorder(&mut self, order: &[String]) -> Result<()> {
-        let before = self.mods.clone();
-        self.mods.sort_by_key(|m| order.iter().position(|id| *id == m.id).unwrap_or(usize::MAX));
-        self.apply().inspect_err(|_| self.mods = before)
-    }
-
-    /// Other options from the same page that are on and change the same files.
-    /// Only one color of a skin can show, so these cannot be on together.
-    fn rivals(&mut self, at: usize) -> Vec<usize> {
-        let Some(page) = self.mods[at].page() else { return Vec::new() };
-        let mine: Vec<_> = self.contents(at);
-        (0..self.mods.len())
-            .filter(|i| *i != at && self.mods[*i].enabled && self.mods[*i].page() == Some(page))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .filter(|i| {
-                let theirs = self.contents(*i);
-                mine.iter().any(|a| theirs.iter().any(|b| a.game_files().any(|f| b.files.contains(f))))
+    fn turn_off_rivals(&mut self, at: usize) -> Vec<String> {
+        let off = self.rivals(at);
+        off.into_iter()
+            .map(|i| {
+                self.mods[i].enabled = false;
+                self.mods[i].option().to_owned()
             })
             .collect()
+    }
+
+    /// Other options from the same page that are on and change mostly the same files.
+    /// Only one color of a skin can show, so these cannot be on together.
+    /// A small file that changes a part of a large one is not an option but an extra.
+    fn rivals(&mut self, at: usize) -> Vec<usize> {
+        let me = &self.mods[at];
+        let Some(page) = me.page().filter(|_| me.enabled && me.parent.is_empty()) else { return Vec::new() };
+        let mine = self.game_files(at);
+        let others: Vec<usize> = (0..self.mods.len())
+            .filter(|i| {
+                let m = &self.mods[*i];
+                *i != at && m.enabled && m.parent.is_empty() && m.page() == Some(page)
+            })
+            .collect();
+        others
+            .into_iter()
+            .filter(|i| {
+                let theirs = self.game_files(*i);
+                let both = mine.intersection(&theirs).count();
+                both > 0 && both * 2 >= mine.len().max(theirs.len())
+            })
+            .collect()
+    }
+
+    fn game_files(&mut self, at: usize) -> HashSet<Box<str>> {
+        self.contents(at).iter().flat_map(|i| i.game_files().map(Into::into).collect::<Vec<Box<str>>>()).collect()
     }
 
     // Contents
 
     fn contents(&mut self, at: usize) -> Vec<Arc<VpkIndex>> {
-        let paks: Vec<Pak> = self.mods[at].paks.iter().filter(|p| !p.missing).cloned().collect();
+        let paks: Vec<Pak> = self.mods[at].active().cloned().collect();
         paks.iter().filter_map(|p| self.index(p)).collect()
     }
 
@@ -687,13 +910,14 @@ impl Library {
         self.indexes.entry(pak.sha256.clone()).or_insert_with(|| read_index(&path).ok().map(Arc::new)).clone()
     }
 
-    /// For each enabled mod: the mods above it that win, with the file count.
+    /// For each mod that is on: the mods that win over it, with the file count.
+    /// Add-ons always win over their main mod, so those are not in the answer.
     pub fn overlaps(&mut self) -> HashMap<String, Vec<(String, usize)>> {
         let known: HashSet<String> = self.mods.iter().flat_map(|m| &m.paks).map(|p| p.sha256.clone()).collect();
         self.indexes.retain(|k, _| known.contains(k));
         let mut owners: HashMap<Box<str>, Vec<usize>> = HashMap::new();
         let mut out = HashMap::new();
-        for at in (0..self.mods.len()).filter(|i| self.mods[*i].enabled).collect::<Vec<_>>() {
+        for at in load_order(&self.mods).into_iter().filter(|i| is_on(&self.mods, &self.mods[*i])).collect::<Vec<_>>() {
             let mut hits: HashMap<usize, usize> = HashMap::new();
             for index in self.contents(at) {
                 for f in index.game_files() {
@@ -706,6 +930,7 @@ impl Library {
                     }
                 }
             }
+            hits.retain(|o, _| self.mods[*o].parent != self.mods[at].id);
             if !hits.is_empty() {
                 let mut hits: Vec<_> = hits.into_iter().collect();
                 hits.sort_by_key(|(i, n)| (std::cmp::Reverse(*n), *i));

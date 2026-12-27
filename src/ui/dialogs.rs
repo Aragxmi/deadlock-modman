@@ -4,27 +4,196 @@ use super::App;
 use super::jobs::Failed;
 use super::theme::{self as t, CORAL, DUSK, FAINT, LILAC, PAPER, SEAM};
 use super::widgets::{BUTTON_HEIGHT, Tone, button, date_text, heading, line, plural, rule, size_text, small, text};
-use crate::gamebanana::{ModCard, ModFile, parse_link};
-use crate::library::Mod;
+use crate::gamebanana::{ModCard, ModFile, PageId, parse_link};
+use crate::library::{Edit, Mod, PageEdit, Place};
 use crate::Result;
 use crate::share::{self, Entry};
-use crate::service::{Package, Update};
+use crate::service::{Package, Snapshot, Update, guess_file};
 use crate::vpk::describe;
 use eframe::egui::{self, Align, Color32, Frame, Id, Key, Label, Layout, Margin, Modal, RichText, ScrollArea, Stroke, TextEdit, Ui, vec2};
+use std::time::{Duration, Instant};
 
 pub enum Dialog {
-    AlreadyHave { have: Vec<String>, old: (String, String), card: Box<ModCard>, file: Box<ModFile> },
+    AlreadyHave(Box<Have>),
     ChooseVpks { job: u64, package: Box<Package>, on: Vec<bool>, about: Vec<String> },
     ChooseFile { update: Update, had: String, chosen: Option<usize> },
-    Remove { id: String, name: String, known: bool },
+    Remove { ids: Vec<String>, what: String, add_ons: usize, with: bool, known: bool },
     Details { id: String },
-    Link { id: String, name: String, text: String },
+    Edit(Box<Form>),
+    /// Choose the main mod for these add-ons.
+    Nest { ids: Vec<String>, what: String, filter: String, to: Option<String> },
     Export { only_on: bool, left_out: usize, list: Vec<Entry>, code: String },
     Import { text: String, others_off: bool, read: Result<Vec<Entry>> },
     ImportProblems { failed: Vec<Failed> },
 }
 
+/// The user installs another file of a page that is already in the list.
+pub struct Have {
+    card: ModCard,
+    file: ModFile,
+    way: Way,
+    /// Mods that can get the file as an add-on, and mods that it can replace: id and name.
+    mains: Vec<(String, String)>,
+    olds: Vec<(String, String)>,
+    main: usize,
+    old: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Way {
+    AddOn,
+    Keep,
+    Replace,
+}
+
+/// Authors write such words next to the files that belong to a main file.
+fn looks_like_add_on(f: &ModFile) -> bool {
+    let words = format!("{} {}", f.name, f.description).to_lowercase();
+    ["optional", "addon", "add-on", "add on", "recolor", "recolour", "retexture", "extra", "patch", "audio", "sound", "voice", "sfx", "music", "requires", "needs the"]
+        .iter()
+        .any(|w| words.contains(w))
+}
+
+/// The form for the details of a mod.
+pub struct Form {
+    id: String,
+    link: String,
+    name: String,
+    author: String,
+    version: String,
+    /// The page of the mod now. The form can keep it without the network.
+    old: Option<PageId>,
+    /// The user typed a link. The app reads its page a moment later.
+    typed: Option<Instant>,
+    asked: Option<PageId>,
+    reading: bool,
+    problem: Option<String>,
+    page: Option<(ModCard, Vec<ModFile>, Option<Vec<u8>>)>,
+    /// None: the user must still answer. Some(0): the user does not know the file.
+    file: Option<u64>,
+}
+
+impl Form {
+    fn new(m: &Mod) -> Self {
+        Self {
+            id: m.id.clone(),
+            link: m.url.clone(),
+            name: m.name.clone(),
+            author: m.author.clone(),
+            version: m.version.clone(),
+            old: m.page(),
+            typed: None,
+            asked: None,
+            reading: false,
+            problem: None,
+            page: None,
+            file: None,
+        }
+    }
+
+    /// The page is here, or the reason why not.
+    pub fn page_read(&mut self, m: &Mod, page: PageId, result: Result<(ModCard, Vec<ModFile>, Option<Vec<u8>>)>) {
+        if self.asked != Some(page) {
+            return;
+        }
+        self.reading = false;
+        match result {
+            Err(e) => self.problem = Some(e.0),
+            Ok((card, mut files, thumb)) => {
+                let new = self.old != Some(page);
+                if new || !m.own_name {
+                    self.name.clone_from(&card.name);
+                }
+                if new || self.author.is_empty() {
+                    self.author.clone_from(&card.author);
+                }
+                files.sort_by_key(|f| (f.archived, std::cmp::Reverse(f.added)));
+                self.file = guess_file(m, &files);
+                if let ([only], None) = (&files[..], self.file) {
+                    self.file = Some(only.id);
+                }
+                if new {
+                    self.version = self.file.and_then(|id| files.iter().find(|f| f.id == id)).map_or_else(String::new, |f| version_of(f, &card));
+                }
+                self.page = Some((card, files, thumb));
+            }
+        }
+    }
+
+    fn edit(self) -> (String, Edit) {
+        let page = match self.page {
+            Some((card, files, thumb)) => (PageEdit::Set(Box::new(card), files.into_iter().find(|f| Some(f.id) == self.file)), thumb),
+            None if self.link.trim().is_empty() => (PageEdit::Remove, None),
+            None => (PageEdit::Keep, None),
+        };
+        (self.id, Edit { name: self.name, author: self.author, version: self.version, page: page.0, thumb: page.1 })
+    }
+}
+
+fn version_of(f: &ModFile, card: &ModCard) -> String {
+    if f.version.is_empty() { card.version.clone() } else { f.version.clone() }
+}
+
+fn field(ui: &mut Ui, name: &str, value: &mut String, hint: &str) -> egui::Response {
+    ui.add_space(4.0);
+    let label = small(ui, name, LILAC);
+    let edit = TextEdit::singleline(value).hint_text(hint).desired_width(f32::INFINITY).margin(Margin::symmetric(11, 8));
+    ui.add(edit).labelled_by(label.id)
+}
+
+/// A radio button with a line of small text under it.
+fn option<T: PartialEq>(ui: &mut Ui, value: &mut T, this: T, name: &str, about: &str) -> bool {
+    let r = ui.radio_value(value, this, RichText::new(name).color(PAPER));
+    if !about.is_empty() {
+        ui.horizontal(|ui| {
+            ui.add_space(28.0);
+            small(ui, about, FAINT);
+        });
+    }
+    r.changed()
+}
+
+fn about_file(f: &ModFile) -> String {
+    let name = if f.description.is_empty() { "" } else { &f.name };
+    let version = if f.version.is_empty() { String::new() } else { format!("version {}", f.version) };
+    let old = if f.archived { "an older file" } else { "" };
+    let facts = [name.to_owned(), version, size_text(f.size), date_text(f.added), old.into()];
+    facts.into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ")
+}
+
 impl Dialog {
+    pub fn already_have(snap: &Snapshot, card: ModCard, file: ModFile) -> Self {
+        let have: Vec<&Mod> = snap.by_page(card.page).collect();
+        let label = |m: &Mod| [m.option(), &m.version, &m.name].into_iter().find(|s| !s.is_empty()).unwrap_or_default().to_owned();
+        let olds: Vec<_> = have.iter().map(|m| (m.id.clone(), label(m))).collect();
+        let mut mains: Vec<(String, String)> = Vec::new();
+        for m in &have {
+            let main = snap.find(&m.parent).unwrap_or(m);
+            if mains.iter().all(|x| x.0 != main.id) {
+                mains.push((main.id.clone(), if main.page() == Some(card.page) { label(main) } else { main.name.clone() }));
+            }
+        }
+        // The mod that is on is most likely the one that the user means.
+        let on = |list: &[(String, String)]| list.iter().position(|x| snap.find(&x.0).is_some_and(|m| snap.is_on(m))).unwrap_or(0);
+        let way = if looks_like_add_on(&file) { Way::AddOn } else { Way::Keep };
+        Self::AlreadyHave(Box::new(Have { main: on(&mains), old: on(&olds), card, file, way, mains, olds }))
+    }
+
+    pub fn edit(m: &Mod) -> Self {
+        Self::Edit(Box::new(Form::new(m)))
+    }
+
+    pub fn remove(snap: &Snapshot, ids: Vec<String>) -> Self {
+        let what = snap.name_all(&ids);
+        let left: Vec<&Mod> = snap.mods.iter().filter(|m| ids.contains(&m.parent) && !ids.contains(&m.id)).collect();
+        let known = ids.iter().filter_map(|id| snap.find(id)).all(|m| m.page().is_some());
+        Self::Remove { add_ons: left.len(), with: left.iter().all(|m| m.page().is_some()), ids, what, known }
+    }
+
+    pub fn nest(snap: &Snapshot, ids: Vec<String>) -> Self {
+        Self::Nest { what: snap.name_all(&ids), ids, filter: String::new(), to: None }
+    }
+
     pub fn export(mods: &[Mod], only_on: bool) -> Self {
         let (list, left_out) = share::entries(mods, only_on);
         let code = share::to_code(&list);
@@ -132,16 +301,43 @@ impl App {
     /// Draw one dialog. Returns it if it stays open.
     fn show_dialog(&mut self, ctx: &egui::Context, d: Dialog) -> Option<Dialog> {
         match d {
-            Dialog::AlreadyHave { have, old, card, file } => {
-                let keep = if have.len() == 1 { "Keep both" } else { "Keep all" };
-                let act = modal(ctx, &format!("You already have {}", card.name), &[("Cancel", Tone::Plain, true), (keep, Tone::Plain, true), ("Replace", Tone::Main, true)], |ui| {
-                    text(ui, format!("Installed: {}.\nNew: {}.", have.join(", "), file.label()), PAPER);
+            Dialog::AlreadyHave(mut h) => {
+                let act = modal(ctx, &format!("You already have {}", h.card.name), &[("Cancel", Tone::Plain, true), ("Install", Tone::Main, true)], |ui| {
+                    text(ui, format!("New file: {}", h.file.label()), PAPER);
+                    ui.add_space(8.0);
+                    let choose = |ui: &mut Ui, id: &str, list: &[(String, String)], at: &mut usize| {
+                        if list.len() > 1 {
+                            ui.horizontal(|ui| {
+                                ui.add_space(28.0);
+                                let width = (ui.available_width() - 8.0).clamp(80.0, 380.0);
+                                super::browse::choice(ui, id, "Which mod", at, &list[*at].1, width, list.iter().enumerate().map(|(i, x)| (i, x.1.clone())));
+                            });
+                        }
+                    };
+                    let main = h.mains[h.main].1.clone();
+                    option(ui, &mut h.way, Way::AddOn, &format!("Add it to {main}"), "For recolors, sounds and other extras. Both stay on, and the new file wins.");
+                    if h.way == Way::AddOn {
+                        choose(ui, "main", &h.mains, &mut h.main);
+                    }
                     ui.add_space(6.0);
-                    text(ui, format!("Replace removes {}. If you keep them, you can switch between them in the list. If they change the same files, only one of them can be on.", old.1), LILAC);
+                    option(ui, &mut h.way, Way::Keep, "Keep it next to the other one", "For another version. If they change mostly the same files, only one of them can be on.");
+                    ui.add_space(6.0);
+                    let old = h.olds[h.old].1.clone();
+                    option(ui, &mut h.way, Way::Replace, &format!("Replace {old}"), "The app deletes the old file. The place in the list stays.");
+                    if h.way == Way::Replace {
+                        choose(ui, "old", &h.olds, &mut h.old);
+                    }
                 });
                 match act {
-                    Act::Stay => return Some(Dialog::AlreadyHave { have, old, card, file }),
-                    Act::Press(i @ (1 | 2)) => drop(self.start_job(*card, *file, (i == 2).then_some(old.0), true)),
+                    Act::Stay => return Some(Dialog::AlreadyHave(h)),
+                    Act::Press(1) => {
+                        let to = match h.way {
+                            Way::AddOn => Place::Under(h.mains[h.main].0.clone()),
+                            Way::Keep => Place::End,
+                            Way::Replace => Place::Replace(h.olds[h.old].0.clone()),
+                        };
+                        self.start_job(h.card, h.file, to, true);
+                    }
                     _ => {}
                 }
             }
@@ -178,14 +374,7 @@ impl App {
                     text(ui, format!("You have: {had}"), LILAC);
                     ui.add_space(6.0);
                     for (i, f) in update.options.iter().enumerate() {
-                        ui.radio_value(&mut chosen, Some(i), RichText::new(f.label()).color(PAPER));
-                        ui.horizontal(|ui| {
-                            ui.add_space(28.0);
-                            let name = if f.description.is_empty() { "" } else { &f.name };
-                            let version = if f.version.is_empty() { String::new() } else { format!("version {}", f.version) };
-                            let facts = [name.to_owned(), version, size_text(f.size), date_text(f.added)];
-                            small(ui, facts.into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", "), FAINT);
-                        });
+                        option(ui, &mut chosen, Some(i), f.label(), &about_file(f));
                     }
                 });
                 match (act, chosen.and_then(|i| update.options.get(i)).cloned()) {
@@ -194,33 +383,59 @@ impl App {
                     _ => {}
                 }
             }
-            Dialog::Remove { id, name, known } => {
-                let act = modal(ctx, &format!("Remove {name}?"), &[("Cancel", Tone::Plain, true), ("Remove", Tone::Danger, true)], |ui| {
-                    let more = if known { "You can download the mod again only if its page is still online." } else { "This mod has no GameBanana page, so you cannot download it again from here." };
+            Dialog::Remove { ids, what, add_ons, mut with, known } => {
+                let act = modal(ctx, &format!("Remove {what}?"), &[("Cancel", Tone::Plain, true), ("Remove", Tone::Danger, true)], |ui| {
+                    let more = if known { "You can download them again only if the page is still online." } else { "A mod without a GameBanana page cannot be downloaded again from here." };
                     text(ui, format!("The app deletes the mod files from the addons folder. {more}"), LILAC);
-                });
-                match act {
-                    Act::Stay => return Some(Dialog::Remove { id, name, known }),
-                    Act::Press(1) => self.remove(id, name),
-                    _ => {}
-                }
-            }
-            Dialog::Link { id, name, text: mut link } => {
-                let found = parse_link(&link);
-                let act = modal(ctx, "Link a GameBanana page", &[("Cancel", Tone::Plain, true), ("Link the page", Tone::Main, found.is_some())], |ui| {
-                    text(ui, format!("Paste the link of the page for {name}. The app then saves its name, author and picture."), LILAC);
-                    ui.add_space(6.0);
-                    let r = ui.add(TextEdit::singleline(&mut link).hint_text("https://gamebanana.com/mods/").desired_width(f32::INFINITY).margin(Margin::symmetric(11, 8)));
-                    if link.is_empty() && ui.memory(|m| m.focused().is_none()) {
-                        r.request_focus();
+                    if add_ons > 0 {
+                        ui.add_space(4.0);
+                        ui.checkbox(&mut with, RichText::new(format!("Also remove {}", plural(add_ons, "add-on"))).color(PAPER));
                     }
                 });
-                match (act, found) {
-                    (Act::Press(1), Some((page, _))) => self.identify(id, page),
-                    (Act::Stay, _) => return Some(Dialog::Link { id, name, text: link }),
+                match act {
+                    Act::Stay => return Some(Dialog::Remove { ids, what, add_ons, with, known }),
+                    Act::Press(1) => self.remove(ids, with, what),
                     _ => {}
                 }
             }
+            Dialog::Nest { ids, what, mut filter, mut to } => {
+                let snap = self.snap.clone();
+                let first = ids.first().and_then(|id| snap.find(id));
+                // Mods of the same page or the same hero are the best guess.
+                let changes = |m: &Mod| m.paks.iter().filter_map(|p| snap.about.get(&p.sha256)).map(|a| a.1.as_str()).collect::<String>();
+                let hero = first.map(|f| format!("{} {}", f.about(), changes(f))).unwrap_or_default();
+                let near = |m: &Mod| match first {
+                    Some(f) if f.page().is_some() && f.page() == m.page() => 0,
+                    Some(_) if !m.about().is_empty() && hero.contains(m.about()) => 1,
+                    _ => 2,
+                };
+                let mut mains: Vec<&Mod> = snap.mods.iter().filter(|m| m.parent.is_empty() && !ids.contains(&m.id)).collect();
+                mains.sort_by_key(|m| near(m));
+                let act = modal(ctx, "Choose the main mod", &[("Cancel", Tone::Plain, true), ("Add to this mod", Tone::Main, to.is_some())], |ui| {
+                    text(ui, format!("Add-on: {what}. It loads only while the main mod is on, and it wins if both change the same file."), LILAC);
+                    ui.add_space(4.0);
+                    if mains.len() > 6 {
+                        ui.add(TextEdit::singleline(&mut filter).hint_text("Filter").desired_width(f32::INFINITY).margin(Margin::symmetric(11, 8)));
+                        ui.add_space(4.0);
+                    }
+                    if mains.is_empty() {
+                        text(ui, "There is no other mod in the list.", PAPER);
+                    }
+                    let words = filter.to_lowercase();
+                    for m in mains.iter().filter(|m| format!("{} {} {}", m.name, m.author, m.about()).to_lowercase().contains(words.trim())) {
+                        option(ui, &mut to, Some(m.id.clone()), &m.name, m.option());
+                    }
+                });
+                match (act, to) {
+                    (Act::Stay, to) => return Some(Dialog::Nest { ids, what, filter, to }),
+                    (Act::Press(1), Some(main)) => {
+                        let first = snap.add_ons(&main).next().map(|m| m.id.clone());
+                        self.move_mods(ids, main, first);
+                    }
+                    _ => {}
+                }
+            }
+            Dialog::Edit(form) => return self.edit_details(ctx, form),
             Dialog::Export { mut only_on, left_out, list, code } => {
                 let some = !list.is_empty();
                 let act = modal(ctx, "Export your mods", &[("Close", Tone::Plain, true), ("Save a text file", Tone::Plain, some), ("Copy the code", Tone::Main, some)], |ui| {
@@ -319,9 +534,84 @@ impl App {
         None
     }
 
+    /// The form for the link, the file, the name, the author and the version.
+    fn edit_details(&mut self, ctx: &egui::Context, mut f: Box<Form>) -> Option<Dialog> {
+        let wanted = parse_link(&f.link).map(|l| l.0);
+        // Read the page when the user stops typing.
+        const PAUSE: Duration = Duration::from_millis(500);
+        let ready = f.typed.is_none_or(|t| t.elapsed() >= PAUSE);
+        if !ready {
+            ctx.request_repaint_after(PAUSE);
+        } else if wanted != f.asked {
+            (f.asked, f.reading, f.problem, f.page, f.file) = (wanted, wanted.is_some(), None, None, None);
+            if let Some(page) = wanted {
+                self.read_page(f.id.clone(), page);
+            }
+        }
+        let linked = f.page.is_some() && wanted == f.asked || f.link.trim().is_empty() || wanted.is_some() && wanted == f.old;
+        let answered = f.page.is_none() || f.file.is_some();
+        let ok = ready && !f.reading && linked && answered && !f.name.trim().is_empty();
+        let mut again = false;
+        let act = modal(ctx, "Edit details", &[("Cancel", Tone::Plain, true), ("Save", Tone::Main, ok)], |ui| {
+            let r = field(ui, "GameBanana page", &mut f.link, "https://gamebanana.com/mods/");
+            if r.changed() {
+                f.typed = Some(Instant::now());
+            }
+            if f.link.is_empty() && f.old.is_none() && ui.memory(|m| m.focused().is_none()) {
+                r.request_focus();
+            }
+            if f.reading {
+                small(ui, "Reading the page", LILAC);
+            } else if let Some(p) = &f.problem {
+                small(ui, p, CORAL);
+                again = button(ui, "Try again", Tone::Plain).clicked();
+            } else if wanted.is_none() && !f.link.trim().is_empty() {
+                small(ui, "This is not a link to a mod or a sound on GameBanana.", CORAL);
+            } else if f.link.trim().is_empty() {
+                small(ui, "With a link, the app gets the name, the author and the picture, and finds new versions.", FAINT);
+            }
+            if let Some((card, files, _)) = &f.page {
+                ui.add_space(8.0);
+                heading(ui, "Which file is it?", 21.0);
+                small(ui, "The app updates the file that you choose here.", LILAC);
+                ui.add_space(2.0);
+                let mut offer = |ui: &mut Ui, old: bool| {
+                    for file in files.iter().filter(|x| x.archived == old) {
+                        if option(ui, &mut f.file, Some(file.id), file.label(), &about_file(file)) {
+                            f.version = version_of(file, card);
+                        }
+                    }
+                };
+                offer(ui, false);
+                offer(ui, true);
+                option(ui, &mut f.file, Some(0), "I do not know", "The app cannot update this mod until you choose its file.");
+                ui.add_space(6.0);
+                rule(ui);
+            }
+            field(ui, "Name", &mut f.name, "");
+            field(ui, "Author", &mut f.author, "");
+            field(ui, "Version", &mut f.version, "");
+        });
+        if again {
+            f.asked = None;
+        }
+        match act {
+            Act::Stay => return Some(Dialog::Edit(f)),
+            Act::Press(1) => {
+                let (id, edit) = f.edit();
+                self.save_details(id, edit);
+            }
+            _ => {}
+        }
+        None
+    }
+
     /// Everything that the app knows about one mod.
     fn details(&self, ui: &mut Ui, m: &Mod) {
         ui.spacing_mut().item_spacing.y = 5.0;
+        if let Some(main) = self.snap.find(&m.parent) {
+            fact(ui, "Add-on of", &main.name);
+        }
         fact(ui, "Author", &m.author);
         fact(ui, "Category", &[m.category.as_str(), &m.subcategory].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", "));
         fact(ui, "Version", &m.version);
@@ -346,6 +636,7 @@ impl App {
             ui.add(Label::new(RichText::new(label).color(PAPER)).wrap().selectable(true));
             let about = match self.snap.about.get(&pak.sha256) {
                 _ if pak.missing => "The file is missing.".to_owned(),
+                _ if pak.off => "This file is off.".to_owned(),
                 Some((n, what)) if what.is_empty() => format!("{}.", plural(*n, "file")),
                 Some((n, what)) => format!("{}. It changes {what}.", plural(*n, "file")),
                 None => "The file cannot be read.".to_owned(),

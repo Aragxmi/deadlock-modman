@@ -4,7 +4,7 @@ use crate::archive::{VpkSet, default_choice, extract_vpks};
 use crate::config::{Settings, backup_dir, cache_dir};
 use crate::gamebanana::{GameBanana, ModCard, ModFile, Model, PageId, Stop, find_update, same_variant};
 use crate::gameinfo::{self, Outcome};
-use crate::library::{Library, Mod, Staged};
+use crate::library::{self, Library, Mod, Place, Staged};
 use crate::vpk::describe;
 use crate::{Result, err, io_reason, steam};
 use std::collections::HashMap;
@@ -96,6 +96,29 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn find(&self, id: &str) -> Option<&Mod> {
         self.mods.iter().find(|m| m.id == id)
+    }
+
+    /// Is the mod on, and its main mod too?
+    pub fn is_on(&self, m: &Mod) -> bool {
+        library::is_on(&self.mods, m)
+    }
+
+    pub fn add_ons(&self, id: &str) -> impl Iterator<Item = &Mod> {
+        self.mods.iter().filter(move |m| !id.is_empty() && m.parent == id)
+    }
+
+    /// The short name: an add-on from the page of its main mod has the same name, so use its note.
+    pub fn label<'a>(&'a self, m: &'a Mod) -> &'a str {
+        let same = self.find(&m.parent).is_some_and(|main| main.page().is_some() && main.page() == m.page() && main.name == m.name);
+        if same && !m.option().is_empty() { m.option() } else { &m.name }
+    }
+
+    /// A name for one mod, or the number of mods.
+    pub fn name_all(&self, ids: &[String]) -> String {
+        match ids {
+            [id] => self.find(id).map_or_else(String::new, |m| self.label(m).to_owned()),
+            _ => format!("{} mods", ids.len()),
+        }
     }
 
     /// How many options of the same page are installed.
@@ -245,15 +268,15 @@ impl Core {
     }
 
     /// Install the chosen VPK files, then make sure that gameinfo.gi loads them.
-    pub fn install(&self, package: &Package, chosen: &[usize], replace: Option<&str>) -> Result<Installed> {
+    pub fn install(&self, package: &Package, chosen: &[usize], to: &Place) -> Result<Installed> {
         let game = self.game_dir().ok_or_else(|| err!("Choose the Deadlock folder first."))?;
         let sets: Vec<&VpkSet> = chosen.iter().filter_map(|i| package.sets.get(*i)).collect();
         if sets.is_empty() {
             return Err(err!("Choose at least one file to install."));
         }
-        self.with_library(|l| l.check_room(sets.len(), replace))?;
+        self.with_library(|l| l.check_room(sets.len(), to))?;
         let staged = Staged::copy(&game, &package.card.name, &sets)?;
-        let (_, turned_off) = self.with_library(|l| l.add(&package.card, &package.file, staged, package.thumb.as_deref(), replace))?;
+        let (_, turned_off) = self.with_library(|l| l.add(&package.card, &package.file, staged, package.thumb.as_deref(), to))?;
         self.repair_gameinfo()?;
         Ok(Installed { name: package.card.name.clone(), turned_off })
     }
@@ -300,6 +323,23 @@ impl Core {
     }
 }
 
+/// Which file of a page is this? Authors pack a mod and then upload it, so the time of the
+/// VPK is a little before the time of the upload. None if that does not give one clear answer.
+pub fn guess_file(m: &Mod, files: &[ModFile]) -> Option<u64> {
+    let known = files.iter().find(|f| f.id == m.file_id || (!m.file_name.is_empty() && f.name.eq_ignore_ascii_case(&m.file_name)));
+    if let Some(f) = known {
+        return Some(f.id);
+    }
+    let made = m.paks.iter().map(|p| p.mtime / 1_000_000_000).max()?;
+    let mut near: Vec<(i64, u64)> = files.iter().map(|f| (f.added - made, f.id)).filter(|n| (0..2 * 86_400).contains(&n.0)).collect();
+    near.sort_unstable();
+    match near[..] {
+        [one] => Some(one.1),
+        [one, two, ..] if two.0 - one.0 > 6 * 3600 => Some(one.1),
+        _ => None,
+    }
+}
+
 /// Details of an installed mod, in the form that an update needs.
 pub fn card_of(m: &Mod) -> ModCard {
     ModCard {
@@ -338,5 +378,24 @@ fn local_file(name: &str, path: &Path) -> ModFile {
         url: String::new(),
         clean: true,
         archived: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::Pak;
+
+    #[test]
+    fn the_time_of_a_file_gives_a_good_guess() {
+        let file = |id, name: &str, added| ModFile { id, added, ..local_file(name, Path::new("/none")) };
+        let hour = 3600;
+        let files = [file(1, "base.zip", 100 * hour), file(2, "gun.zip", 160 * hour), file(3, "red.zip", 160 * hour + 60)];
+        let packed = |hours: i64| Mod { paks: vec![Pak { mtime: hours * hour * 1_000_000_000, ..Pak::default() }], ..Mod::default() };
+        assert_eq!(guess_file(&packed(99), &files), Some(1));
+        assert_eq!(guess_file(&packed(159), &files), None); // two files at the same time
+        assert_eq!(guess_file(&packed(300), &files), None); // copied later, so the time says nothing
+        assert_eq!(guess_file(&Mod { file_name: "GUN.zip".into(), ..packed(300) }, &files), Some(2));
+        assert_eq!(guess_file(&Mod { file_id: 3, ..packed(99) }, &files), Some(3));
     }
 }

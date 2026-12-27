@@ -31,6 +31,8 @@ pub enum Icon {
     Play,
     Left,
     Right,
+    Up,
+    Down,
 }
 
 /// Text on one line. It ends in "…" if there is no room.
@@ -98,6 +100,14 @@ pub fn button(ui: &mut Ui, text: &str, tone: Tone) -> Response {
     r.on_hover_cursor(CursorIcon::PointingHand)
 }
 
+/// A button that can be off. In a row that wraps, it goes to the next line when there is no room.
+pub fn button_if(ui: &mut Ui, enabled: bool, text: &str, tone: Tone) -> Response {
+    if ui.layout().main_wrap() && ui.available_size_before_wrap().x < button_width(ui, text) {
+        ui.end_row();
+    }
+    ui.add_enabled_ui(enabled, |ui| button(ui, text, tone)).inner
+}
+
 /// A button at a fixed place.
 pub fn button_at(ui: &mut Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::Debug, text: &str, tone: Tone) -> Response {
     let r = ui.interact(rect, ui.scope_id().with(id), Sense::click());
@@ -157,6 +167,8 @@ pub fn paint_icon(p: &Painter, c: Pos2, icon: Icon, color: Color32) {
             p.add(egui::Shape::convex_polygon(vec![at(-3.5, -6.0), at(6.5, 0.0), at(-3.5, 6.0)], color, Stroke::NONE));
         }
         Icon::Left => drop(p.line(vec![at(3.0, -6.0), at(-3.0, 0.0), at(3.0, 6.0)], s)),
+        Icon::Up => drop(p.line(vec![at(-5.0, 2.5), at(0.0, -2.5), at(5.0, 2.5)], s)),
+        Icon::Down => drop(p.line(vec![at(-5.0, -2.5), at(0.0, 2.5), at(5.0, -2.5)], s)),
         Icon::Right => drop(p.line(vec![at(-3.0, -6.0), at(3.0, 0.0), at(-3.0, 6.0)], s)),
     }
 }
@@ -205,6 +217,21 @@ pub fn paint_bolt(p: &Painter, r: Rect, travel: f32, enabled: bool, hover: bool)
     p.rect_filled(body, inner, mix(off, AMETHYST, strength));
     let knob = Rect::from_center_size(pos2(x + length * 0.3, r.center().y), vec2((h * 0.15).max(3.5), h * 0.7));
     p.rect(knob, CornerRadius::same((knob.width() / 2.0) as u8), mix(LILAC, PAPER, strength), Stroke::new(1.0, INK), StrokeKind::Outside);
+}
+
+/// A check box at a fixed place.
+pub fn check_at(ui: &mut Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::Debug, on: bool, name: &str) -> Response {
+    let r = ui.interact(rect, ui.scope_id().with(id), Sense::click());
+    r.widget_info(|| WidgetInfo::selected(Role::CheckBox, ui.is_enabled(), on, name));
+    let b = Rect::from_center_size(rect.center(), Vec2::splat(20.0));
+    let p = ui.painter();
+    p.rect(b, 5, if on { AMETHYST } else { INK }, Stroke::new(1.5, if on || r.hovered() { AMETHYST_LIGHT } else { t::FAINT }), StrokeKind::Inside);
+    if on {
+        let at = |x: f32, y: f32| b.center() + vec2(x, y);
+        p.line(vec![at(-4.5, 0.0), at(-1.5, 3.5), at(5.0, -4.0)], Stroke::new(2.2, INK));
+    }
+    focus_ring(p, &r, b, 5);
+    r.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// A check box with a line of text.

@@ -5,7 +5,7 @@ mod common;
 use common::{Mock, SAMPLE, home, isolated, make_game, stock};
 use deadbolt::archive::extract_vpks;
 use deadbolt::gamebanana::{Model, PageId, Stop, Thread, SORTS};
-use deadbolt::library::{Library, Mod, Staged};
+use deadbolt::library::{Edit, Library, Mod, PageEdit, Place, Placed, Staged};
 use deadbolt::service::Core;
 use deadbolt::vpk::write_for_tests;
 use deadbolt::{Result, desktop, single, steam};
@@ -38,8 +38,33 @@ impl Env {
             Stop::Cancelled => panic!(),
         })?;
         let chosen = chosen.map(<[_]>::to_vec).or_else(|| package.known_choice(None)).unwrap_or_else(|| package.suggestion());
-        self.core.install(&package, &chosen, replace)?;
+        self.core.install(&package, &chosen, &replace.map_or(Place::End, |id| Place::Replace(id.into())))?;
         Ok(replace.map_or_else(|| self.mods().last().unwrap().id.clone(), Into::into))
+    }
+
+    /// Install a file as an add-on.
+    fn add_on(&self, id: u64, file: u64, main: &str) -> String {
+        let before = self.mods();
+        let p = self.core.gb.page(page(id)).unwrap();
+        let f = p.files.iter().find(|f| f.id == file).unwrap().clone();
+        let package = self.core.fetch(p.card, f, &|_, _| {}, &AtomicBool::new(false)).ok().unwrap();
+        self.core.install(&package, &[0], &Place::Under(main.into())).unwrap();
+        self.mods().into_iter().find(|m| before.iter().all(|b| b.id != m.id)).unwrap().id
+    }
+
+    /// A page like "Shiv Resharpened": a main file, the same without animations, and optional files.
+    fn shiv(&self) {
+        let body = |n: usize| (0..n).map(|i| format!("models/heroes_staging/shiv/part{i}.vmdl_c")).collect::<Vec<_>>();
+        self.mock.add("Mod", 756_293, "Shiv Resharpened (NEW STYLE)", "PloobisMDL", 33295, 33323, "1.1", "show");
+        for (id, name, files, about) in [
+            (1_933_454, "shiv_resharpened_v1_1.zip", body(10), "Shiv model + Default Textures + Anims"),
+            (1_933_453, "shiv_no_anims_v1_1.zip", body(9), "NO ANIMS + Shiv model + Default Textures"),
+            (1_944_540, "golden_gun_11.zip", body(1), "Optional GOLDEN GUN recolor for all Skins"),
+            (1_933_347, "fine_shade_of_purple.zip", body(3), "Optional PURPLE + GOLD recolor + Shoutout FineOkay"),
+        ] {
+            let files: Vec<(&str, &[u8])> = files.iter().map(|f| (f.as_str(), name.as_bytes())).collect();
+            self.mock.zip(756_293, id, name, &[("pak01_dir.vpk", &files)], "1", about, 1_797_156_000);
+        }
     }
 
     fn mods(&self) -> Vec<Mod> {
@@ -169,7 +194,7 @@ fn options_in_one_download() {
         let names: Vec<_> = package.sets.iter().map(|s| s.name.clone()).collect();
         assert_eq!(names, ["Blue version/pak11_dir.vpk", "Main/pak10_dir.vpk", "Red version/pak11_dir.vpk"]);
         assert_eq!((package.known_choice(None), package.suggestion()), (None, vec![0, 1]));
-        e.core.install(&package, &[1, 2], None).unwrap();
+        e.core.install(&package, &[1, 2], &Place::End).unwrap();
         assert_eq!(e.names(), paks(2));
         // Blue and Red have the same file name. The last choice must still be clear.
         assert_eq!(fetch().known_choice(Some(&e.mods()[0])), Some(vec![1, 2]));
@@ -183,13 +208,13 @@ fn order_toggle_and_remove() {
         let ids: Vec<String> = [700001, 700002, 700003].map(|i| e.get(i, None, None, None).unwrap()).into();
         let [a, b, c] = &ids[..] else { panic!() };
         let bodies: Vec<_> = ids.iter().map(|i| e.body(i)).collect();
-        e.lib(|l| l.reorder(&[c.clone(), a.clone(), b.clone()]));
+        e.lib(|l| l.move_to(std::slice::from_ref(c), "", Some(a)));
         assert_eq!([c, a, b].map(|i| e.slots(i)), [[1], [2], [3]]);
-        e.lib(|l| l.set_enabled(a, false));
+        e.lib(|l| l.set_enabled(std::slice::from_ref(a), false));
         assert!(e.slots(b) == [2] && e.names() == paks(2) && e.slots(a).is_empty());
-        e.lib(|l| l.set_enabled(a, true));
+        e.lib(|l| l.set_enabled(std::slice::from_ref(a), true));
         assert!(e.slots(a) == [2] && ids.iter().map(|i| e.body(i)).eq(bodies));
-        e.lib(|l| l.remove(c));
+        e.lib(|l| l.remove(std::slice::from_ref(c), false));
         assert!(e.slots(a) == [1] && e.slots(b) == [2] && e.names() == paks(2));
     });
 }
@@ -212,10 +237,11 @@ fn files_that_are_already_there() {
         assert_eq!(e.slots(&new), [4]);
         assert_eq!(e.names(), ["pak01_dir.vpk", "pak02_000.vpk", "pak02_dir.vpk", "pak03_dir.vpk", "pak04_dir.vpk"]);
         let skin = e.mods().into_iter().find(|m| m.name == "My Skin").unwrap().id;
-        e.lib(|l| l.set_enabled(&skin, true));
+        e.lib(|l| l.set_enabled(std::slice::from_ref(&skin), true));
         assert_eq!(e.slots(&skin).len(), 1);
         let card = e.core.gb.page(page(694568)).unwrap().card;
-        e.lib(|l| l.identify(&skin, &card, None));
+        let edit = Edit { name: card.name.clone(), author: card.author.clone(), version: String::new(), page: PageEdit::Set(Box::new(card), None), thumb: None };
+        e.lib(|l| l.edit(&skin, &edit));
         assert_eq!((e.one(&skin).name.as_str(), e.one(&skin).version.as_str()), ("Vatican Vindicta (CITY NEVERS SLEEPS)", ""));
     });
 }
@@ -283,7 +309,7 @@ fn colors_of_one_skin() {
         let on = || ids.iter().map(|i| e.one(i).enabled).collect::<Vec<_>>();
         assert_eq!(on(), [false, false, true]); // the newest install is on
         assert!(e.names() == paks(1) && e.one(&ids[2]).version.is_empty()); // "RED" is not a version
-        assert_eq!(e.lib(|l| l.set_enabled(&ids[1], true)), ["yamato_remodel_color_3_red_6aa60.zip"]);
+        assert_eq!(e.lib(|l| l.set_enabled(&[ids[1].clone()], true)), ["yamato_remodel_color_3_red_6aa60.zip"]);
         assert_eq!(on(), [false, true, false]);
         assert!(e.body(&ids[1]).ends_with(b"color1"));
         // Options that change different files can be on together.
@@ -308,8 +334,8 @@ fn update_keeps_variant_place_and_state() {
         let e = Env::new();
         let other = e.get(700001, None, None, None).unwrap();
         let ns = e.get(694568, Some(1852032), None, None).unwrap();
-        e.lib(|l| l.reorder(&[ns.clone(), other.clone()]));
-        e.lib(|l| l.set_enabled(&ns, false));
+        e.lib(|l| l.move_to(std::slice::from_ref(&ns), "", Some(&other)));
+        e.lib(|l| l.set_enabled(std::slice::from_ref(&ns), false));
         assert!(e.core.find_updates(&|_, _| {}).updates.is_empty());
         e.mock.archive_files(694568);
         e.mock.zip(694568, 1955431, "vaticanvindicta.zip", &[("pak96_dir.vpk", &[("models/a.vmdl_c", b"new")])], "1.2.3", "Fixed scope clicking noise", 1_798_289_059);
@@ -413,5 +439,155 @@ fn desktop_entry_and_second_start() {
         single::listen(listener, move |l| tx.send(l).unwrap());
         assert!(matches!(single::start("https://gamebanana.com/mods/1"), single::Start::HandedOver));
         assert_eq!(rx.recv().unwrap(), "https://gamebanana.com/mods/1");
+    });
+}
+
+#[test]
+fn add_ons_follow_their_main_mod() {
+    isolated("add_ons_follow_their_main_mod", || {
+        let e = Env::new();
+        e.shiv();
+        let other = e.get(700001, None, None, None).unwrap();
+        let base = e.get(756_293, Some(1_933_454), None, None).unwrap();
+        let gun = e.add_on(756_293, 1_944_540, &base);
+        // The add-on loads before its main mod, so it wins. In the list it comes after it.
+        assert_eq!([&other, &gun, &base].map(|i| e.slots(i)), [[1], [2], [3]]);
+        let purple = e.add_on(756_293, 1_933_347, &gun); // under an add-on: goes to the main mod
+        let order = |e: &Env| e.mods().iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        assert_eq!(order(&e), [&other, &base, &purple, &gun].map(Clone::clone));
+        assert_eq!([&other, &purple, &gun, &base].map(|i| e.slots(i)), [[1], [2], [3], [4]]);
+        // The golden gun must win over all: move it up in the group.
+        e.lib(|l| l.move_to(std::slice::from_ref(&gun), &base, Some(&purple)));
+        assert_eq!([&gun, &purple, &base].map(|i| e.slots(i)), [[2], [3], [4]]);
+        // Both change the same file, and the main mod does not complain about its add-ons.
+        let o = e.lib(|l| Ok(l.overlaps()));
+        assert!(o.len() == 1 && o[&purple] == [(gun.clone(), 1)], "{o:?}");
+
+        // The main switch turns off the group. Each add-on keeps its own switch.
+        e.lib(|l| l.set_enabled(std::slice::from_ref(&purple), false));
+        e.lib(|l| l.set_enabled(std::slice::from_ref(&base), false));
+        assert_eq!(e.names(), paks(1));
+        assert!(!Library::open(&e.game).scan().unwrap());
+        e.lib(|l| l.set_enabled(std::slice::from_ref(&base), true));
+        assert_eq!(e.names(), paks(3));
+        assert!(e.one(&gun).enabled && !e.one(&purple).enabled);
+
+        // The version without animations is an option, not an extra, so the group goes off.
+        let plain = e.get(756_293, Some(1_933_453), None, None).unwrap();
+        assert!(!e.one(&base).enabled && e.one(&gun).enabled && e.slots(&gun).is_empty() && e.slots(&plain) == [2]);
+        e.lib(|l| l.set_enabled(std::slice::from_ref(&base), true));
+        assert!(!e.one(&plain).enabled && e.names() == paks(3));
+        // A small file at the top level is not an option of the large one.
+        e.lib(|l| l.move_to(std::slice::from_ref(&gun), "", Some(&base)));
+        e.lib(|l| l.set_enabled(std::slice::from_ref(&gun), true));
+        assert!(e.one(&base).enabled && e.slots(&gun) == [2] && e.slots(&base) == [3]);
+
+        // A group that goes under another mod brings its add-ons.
+        e.lib(|l| l.move_to(std::slice::from_ref(&base), &other, None));
+        assert!([&base, &purple].iter().all(|i| e.one(i).parent == other));
+        // Nothing can go under itself.
+        e.lib(|l| l.move_to(&[other.clone(), base.clone()], &base, None));
+        assert!(e.one(&other).parent.is_empty() && e.one(&base).parent == other);
+        // Without the main mod, its add-ons are normal mods again.
+        e.lib(|l| l.remove(std::slice::from_ref(&other), false));
+        assert!(e.mods().len() == 4 && e.mods().iter().all(|m| m.parent.is_empty()));
+        e.lib(|l| l.move_to(&[purple.clone(), gun.clone()], &base, None));
+        e.lib(|l| l.remove(std::slice::from_ref(&base), true));
+        assert_eq!(order(&e), [plain]);
+        assert_eq!(fs::read_dir(e.game.join("addons/disabled")).unwrap().count(), 1);
+    });
+}
+
+#[test]
+fn many_mods_at_once() {
+    isolated("many_mods_at_once", || {
+        let e = Env::new();
+        let ids: Vec<String> = [700001, 700002, 700003].map(|i| e.get(i, None, None, None).unwrap()).into();
+        let colors: Vec<String> = [1851504, 1851505].map(|f| e.get(691863, Some(f), None, None).unwrap()).into();
+        e.lib(|l| l.set_enabled(&ids, false));
+        assert_eq!(e.names(), paks(1));
+        let all: Vec<String> = ids.iter().chain(&colors).cloned().collect();
+        e.lib(|l| l.set_enabled(&all, true));
+        // Only one color can be on. The higher one stays.
+        assert!(e.names() == paks(4) && e.one(&colors[0]).enabled && !e.one(&colors[1]).enabled);
+        assert!(e.core.with_library(|l| l.set_enabled(&["gone".into()], true)).is_err());
+        assert_eq!(e.names(), paks(4));
+        e.lib(|l| l.remove(&ids, true));
+        assert!(e.mods().len() == 2 && e.names() == paks(1));
+    });
+}
+
+#[test]
+fn files_of_one_download_have_their_own_switch() {
+    isolated("files_of_one_download_have_their_own_switch", || {
+        let e = Env::new();
+        let id = e.get(650634, None, Some(&[0, 1]), None).unwrap();
+        e.lib(|l| l.set_file_on(&id, 0, false));
+        assert!(e.names() == paks(1) && e.one(&id).paks[1].stem == "pak01" && e.one(&id).enabled);
+        assert!(!e.lib(Library::scan) && !Library::open(&e.game).scan().unwrap());
+        // The same download again: the switch stays.
+        e.get(650634, None, Some(&[0, 1]), Some(&id)).unwrap();
+        assert!(e.one(&id).paks[0].off && e.names() == paks(1));
+        // The last file off turns off the mod, and "on" then brings back all files.
+        e.lib(|l| l.set_file_on(&id, 1, false));
+        assert!(!e.one(&id).enabled && e.names().is_empty());
+        e.lib(|l| l.set_enabled(std::slice::from_ref(&id), true));
+        assert_eq!(e.names(), paks(2));
+    });
+}
+
+#[test]
+fn details_can_change_again_and_again() {
+    isolated("details_can_change_again_and_again", || {
+        let e = Env::new();
+        e.vpk("pak03_dir.vpk", "models/heroes_staging/haze/haze.vmdl_c", b"x");
+        e.lib(Library::scan);
+        let id = e.mods()[0].id.clone();
+        let set = |mod_id: u64, file: Option<u64>, name: &str| {
+            let p = e.core.gb.page(page(mod_id)).unwrap();
+            let file = file.map(|id| p.files.iter().find(|f| f.id == id).unwrap().clone());
+            let name = if name.is_empty() { p.card.name.clone() } else { name.to_owned() };
+            let edit = Edit { name, author: p.card.author.clone(), version: "1".into(), page: PageEdit::Set(Box::new(p.card), file), thumb: None };
+            e.lib(|l| l.edit(&id, &edit));
+            e.one(&id)
+        };
+        // The wrong page first, then the right page, then the file.
+        assert_eq!(set(694568, None, "").name, "Vatican Vindicta (CITY NEVERS SLEEPS)");
+        assert!(e.core.find_updates(&|_, _| {}).checked == 0);
+        let m = set(700001, None, "");
+        assert!(m.mod_id == 700001 && m.file_id == 0 && m.url.ends_with("/700001"));
+        assert_eq!(set(700001, Some(2000001), "My Haze").file_id, 2000001);
+        // Now updates work, and they keep the name of the user.
+        e.mock.archive_files(700001);
+        e.mock.zip(700001, 3_000_000, "new.zip", &[("pak01_dir.vpk", &[("models/a.vmdl_c", b"new")])], "2.0", "", 1_799_000_000);
+        let r = e.core.find_updates(&|_, _| {});
+        assert_eq!(r.updates[0].pick.as_ref().unwrap().id, 3_000_000);
+        e.get(700001, Some(3_000_000), None, Some(&id)).unwrap();
+        assert!(e.one(&id).name == "My Haze" && e.one(&id).version == "2.0" && e.body(&id).ends_with(b"new"));
+        // Without the network only the text changes. Without a page, the mod is a normal file again.
+        let keep = Edit { name: "Haze 2".into(), author: "me".into(), version: "3".into(), page: PageEdit::Keep, thumb: None };
+        e.lib(|l| l.edit(&id, &keep));
+        assert!(e.one(&id).file_id == 3_000_000 && e.one(&id).name == "Haze 2" && e.one(&id).own_name);
+        e.lib(|l| l.edit(&id, &Edit { page: PageEdit::Remove, ..keep.clone() }));
+        let m = e.one(&id);
+        assert!(m.page().is_none() && m.file_id == 0 && m.name == "Haze 2" && m.author == "me" && m.url.is_empty());
+    });
+}
+
+#[test]
+fn imported_groups() {
+    isolated("imported_groups", || {
+        let e = Env::new();
+        let ids: Vec<String> = [700001, 700002, 700003].map(|i| e.get(i, None, None, None).unwrap()).into();
+        let placed = |i: usize, on: bool, parent: Option<&str>| Placed { id: ids[i].clone(), on, parent: parent.map(Into::into), off: Vec::new() };
+        e.lib(|l| l.arrange(&[placed(2, true, Some("")), placed(0, true, Some(&ids[2]))], true));
+        assert_eq!([0, 2].map(|i| e.slots(&ids[i])), [[1], [2]]);
+        assert!(!e.one(&ids[1]).enabled);
+        // A list that does not know groups leaves them alone.
+        e.lib(|l| l.arrange(&[placed(1, true, None), placed(0, true, None), placed(2, true, None)], false));
+        assert!(e.one(&ids[0]).parent == ids[2] && e.slots(&ids[1]) == [1] && e.slots(&ids[0]) == [2]);
+        // A circle cannot make mods disappear.
+        e.lib(|l| l.arrange(&[placed(0, true, Some(&ids[1])), placed(1, true, Some(&ids[0]))], false));
+        assert!(e.mods().len() == 3 && e.names() == paks(3) && e.mods().iter().all(|m| m.parent.is_empty()));
     });
 }
