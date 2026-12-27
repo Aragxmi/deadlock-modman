@@ -3,8 +3,10 @@
 A small Deadlock mod manager for Linux.
 
 - It writes the mod lines into `game/citadel/gameinfo.gi`, in the right place in `SearchPaths`.
-- It downloads and installs mods and sounds from GameBanana.
-- It saves the name, author, version, page and files of each mod.
+- It downloads and installs mods and sounds from GameBanana, and updates them.
+- It shows the comments of each mod, with the newest one first. Words such as "not working" have a color.
+- It saves the name, author, version, page, picture and files of each mod.
+- It exports your list of mods as a text file or a short code. A friend can import it.
 
 ## Run
 
@@ -33,14 +35,23 @@ Two commands work without a window:
 | Settings | `~/.config/deadbolt/settings.json` |
 | Pictures, log | `~/.cache/deadbolt/` |
 
-## Run from source
+## Share your mods
+
+Click **Export** to get a code such as `DEADBOLT1-…`, or to save a text file. Both hold the links, the files, the order, and which mods are on. The code needs no server, so it does not expire.
+
+Click **Import**, then paste a code or any text with GameBanana links. You can also choose a saved file.
+
+## Build from source
+
+Deadbolt is written in Rust. You need Rust 1.95 or newer.
 
 ```sh
-pip install PySide6-Essentials requests certifi
-python -m deadbolt
+cargo run --release     # build and start the app
+cargo test              # run the tests
+packaging/build.sh      # build the AppImage
 ```
 
-`packaging/build.sh` builds the AppImage. `pytest tests` runs the tests. The tests need `pytest`, `pillow`, `7z` and `rar`.
+The code has no `unsafe` blocks. The compiler refuses them.
 
 ## License
 

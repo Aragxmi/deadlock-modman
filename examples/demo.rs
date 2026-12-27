@@ -1,0 +1,66 @@
+//! Fill a new home folder with mods, and answer as GameBanana does. For pictures of the interface.
+//! Start it with DEADBOLT_API_BASE and HOME set, then start the app with the same values.
+
+#[path = "../tests/common/mod.rs"]
+mod common;
+
+use common::{Mock, make_game};
+use deadbolt::gamebanana::{Model, PageId, Stop};
+use deadbolt::service::Core;
+use std::sync::atomic::AtomicBool;
+
+fn main() {
+    let game = make_game();
+    let mock = Mock::start();
+    let now = chrono::Utc::now().timestamp();
+    let day = 86_400;
+    mock.add("Mod", 800_001, "Deadlock Performance and Visibility Overhaul with Custom Particle Colors, Minimap Icons and Ability Timers", "a_very_long_author_name_for_a_test", 31713, 0, "12.10.3-beta", "show");
+    mock.add("Mod", 800_002, "ヴィンディクタ 夜の都市 Скин для Виндикты", "日本語の作者", 33295, 33324, "", "show");
+    mock.zip(800_001, 3_000_001, "overhaul.zip", &[("pak33_dir.vpk", &[("panorama/a.vxml_c", b"1"), ("models/heroes_staging/haze/1.vmdl_c", b"2")])], "12.10.3-beta", "", now - 40 * day);
+    mock.zip(800_002, 3_000_002, "cjk.zip", &[("pak33_dir.vpk", &[("models/heroes_staging/hornet/hornet.vmdl_c", b"cjk")])], "", "", now - 90 * day);
+    let core = Core::new().unwrap();
+    for (id, file, on) in [(650_634, 0, true), (694_568, 1_852_033, true), (691_863, 1_851_504, true), (691_863, 1_851_502, false), (800_001, 0, true), (800_002, 0, true), (700_001, 0, true), (700_002, 0, false), (689_161, 0, true)] {
+        if id == 689_161 {
+            mock.zip(id, 3_000_003, "warn.zip", &[("pak01_dir.vpk", &[("sounds/x.vsnd_c", b"w")])], "", "", now - 5 * day);
+        }
+        let p = core.gb.page(PageId { model: Model::Mod, id }).unwrap();
+        let f = p.files.iter().find(|f| file == 0 || f.id == file).unwrap().clone();
+        let package = match core.fetch(p.card, f, &|_, _| {}, &AtomicBool::new(false)) {
+            Ok(p) => p,
+            Err(Stop::Failed(e)) => panic!("{e}"),
+            Err(Stop::Cancelled) => return,
+        };
+        core.install(&package, &package.suggestion(), None).unwrap();
+        if !on {
+            let last = core.snapshot().mods.last().unwrap().id.clone();
+            core.with_library(|l| l.set_enabled(&last, false)).unwrap();
+        }
+    }
+    deadbolt::vpk::write_for_tests(&game.join("addons/pak40_dir.vpk"), &[("models/heroes_staging/yamato/x.vmdl_c", b"?")], None);
+    // A new version for one mod, and a page with real talk.
+    mock.archive_files(700_001);
+    mock.zip(700_001, 3_100_000, "mod_1_new.zip", &[("pak20_dir.vpk", &[("models/heroes_staging/haze/1.vmdl_c", b"new")])], "1.1", "", now - 2 * day);
+    mock.archive_files(694_568);
+    mock.zip(694_568, 3_100_001, "vatican_vindicta_fix.zip", &[("pak96_dir.vpk", &[("models/heroes_staging/hornet/hornet.vmdl_c", b"n1")])], "1.2.3", "Works with the December update", now - 6 * day);
+    mock.zip(694_568, 3_100_002, "vatican_vindicta_noscope_fix.zip", &[("pak96_dir.vpk", &[("models/heroes_staging/hornet/hornet.vmdl_c", b"n2")])], "1.2.3", "Without the custom scope", now - 6 * day);
+    let talk: [(u64, i64, &str, &str, u64, &[&str]); 8] = [
+        (9001, now - 2400, "kestrel", "<p>still works after today's patch, thanks!</p>", 0, &[]),
+        (9002, now - 9 * 3600, "MoleOnWheels", "<p>The wings are <b>invisible</b> in the hideout for me. In a match it works. Is it a known bug?</p>", 2, &[]),
+        (9003, now - 30 * 3600, "bopper with a rather long user name", "<p>It is not working with the custom scope mod, the game crashes when I pick her.</p><p>My log: https://example.com/a/very/long/link/that/has/no/spaces/and/goes/on/and/on/and/on/log.txt</p>", 0, &[]),
+        (9004, now - 3 * day, "neoNote", "<p>1.2.3 is out:</p><ul><li>fixed the missing textures</li><li>new color for the ult</li></ul>", 0, &["Submitter"]),
+        (9005, now - 5 * day, "Юлия", "<p>Очень красиво! 최고예요 ❤ 😀</p>", 0, &[]),
+        (9006, now - 8 * day, "tarkin", "<p>broken since the last update</p>", 1, &[]),
+        (9007, now - 9 * day, "tarkin", "<p>can you make one for <a href=\"https://gamebanana.com/mods/691863\">Yamato</a>?</p>", 0, &[]),
+        (9008, now - 12 * day, "ok", "<p>ok</p>", 0, &[]),
+    ];
+    for (id, at, who, text, replies, labels) in talk {
+        mock.post("Mod/694568", id, at, who, text, replies, labels);
+    }
+    mock.post("Post/9002", 9101, now - 8 * 3600, "neoNote", "<p>Yes, I will fix it this week.</p>", 0, &["Submitter"]);
+    mock.post("Post/9002", 9102, now - 7 * 3600, "MoleOnWheels", "<p>Nice, thank you</p>", 0, &[]);
+    mock.post("Post/9006", 9103, now - 7 * day, "neoNote", "<p>Please try the new file.</p>", 0, &["Submitter"]);
+    println!("ready");
+    loop {
+        std::thread::park();
+    }
+}

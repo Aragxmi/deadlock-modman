@@ -1,0 +1,44 @@
+[package]
+name = "deadbolt"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.95"
+description = "A Deadlock mod manager for Linux"
+license-file = "LICENSE"
+repository = "https://github.com/Aragxmi/deadlock-modman"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "wayland", "x11", "accesskit", "clipboard", "default_fonts", "system_fonts"] }
+html-escape = "0.2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+log = { version = "0.4", features = ["std"] }
+md-5 = "0.10"
+notify = { version = "8", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-webpki-roots", "http2", "gzip"] }
+rustix = { version = "1", features = ["fs"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+# Load Wayland libraries at run time, and draw a title bar on desktops that give none.
+winit = { version = "0.30", default-features = false, features = ["wayland", "wayland-dlopen", "wayland-csd-adwaita", "x11"] }
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", default-features = false, features = ["eframe"] }
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+
+# Pictures and checksums are slow without this in tests.
+[profile.dev.package."*"]
+opt-level = 2

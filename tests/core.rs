@@ -1,0 +1,417 @@
+//! Installs, order, updates and failures, against a local copy of the API.
+
+mod common;
+
+use common::{Mock, SAMPLE, home, isolated, make_game, stock};
+use deadbolt::archive::extract_vpks;
+use deadbolt::gamebanana::{Model, PageId, Stop, Thread, SORTS};
+use deadbolt::library::{Library, Mod, Staged};
+use deadbolt::service::Core;
+use deadbolt::vpk::write_for_tests;
+use deadbolt::{Result, desktop, single, steam};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+
+fn page(id: u64) -> PageId {
+    PageId { model: Model::Mod, id }
+}
+
+struct Env {
+    mock: Mock,
+    core: Core,
+    game: PathBuf,
+}
+
+impl Env {
+    fn new() -> Self {
+        let game = make_game();
+        Self { mock: Mock::start(), core: Core::new().unwrap(), game }
+    }
+
+    /// Install a file of a page, and return the id of the mod.
+    fn get(&self, id: u64, file: Option<u64>, chosen: Option<&[usize]>, replace: Option<&str>) -> Result<String> {
+        let p = self.core.gb.page(page(id))?;
+        let f = p.files.iter().find(|f| file.is_none_or(|id| f.id == id)).unwrap().clone();
+        let package = self.core.fetch(p.card, f, &|_, _| {}, &AtomicBool::new(false)).map_err(|e| match e {
+            Stop::Failed(e) => e,
+            Stop::Cancelled => panic!(),
+        })?;
+        let chosen = chosen.map(<[_]>::to_vec).or_else(|| package.known_choice(None)).unwrap_or_else(|| package.suggestion());
+        self.core.install(&package, &chosen, replace)?;
+        Ok(replace.map_or_else(|| self.mods().last().unwrap().id.clone(), Into::into))
+    }
+
+    fn mods(&self) -> Vec<Mod> {
+        self.core.snapshot().mods
+    }
+
+    fn one(&self, id: &str) -> Mod {
+        self.core.snapshot().find(id).unwrap().clone()
+    }
+
+    fn slots(&self, id: &str) -> Vec<usize> {
+        self.one(id).slots().collect()
+    }
+
+    /// The bytes of the first VPK of a mod.
+    fn body(&self, id: &str) -> Vec<u8> {
+        fs::read(self.one(id).paks[0].main_file(&self.game.join("addons"))).unwrap()
+    }
+
+    fn names(&self) -> Vec<String> {
+        let mut v: Vec<_> = fs::read_dir(self.game.join("addons")).into_iter().flatten().flatten().filter(|e| e.path().is_file()).map(|e| e.file_name().into_string().unwrap()).collect();
+        v.sort();
+        v
+    }
+
+    fn lib<T>(&self, work: impl FnOnce(&mut Library) -> Result<T>) -> T {
+        self.core.with_library(work).unwrap()
+    }
+
+    fn vpk(&self, name: &str, file: &str, body: &[u8]) {
+        write_for_tests(&self.game.join("addons").join(name), &[(file, body)], None);
+    }
+}
+
+fn paks(n: usize) -> Vec<String> {
+    (1..=n).map(|i| format!("pak{i:02}_dir.vpk")).collect()
+}
+
+#[test]
+fn finds_the_game() {
+    isolated("finds_the_game", || {
+        assert_eq!(steam::find_game(), None);
+        let lib = home().join("big drive/SteamLibrary");
+        let game = lib.join("steamapps/common/Deadlock/game/citadel");
+        fs::create_dir_all(game.join("addons")).unwrap();
+        fs::write(game.join("gameinfo.gi"), SAMPLE).unwrap();
+        let root = home().join(".local/share/Steam/steamapps");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("libraryfolders.vdf"), format!("\"libraryfolders\"\n{{\n \"0\"\n {{\n \"path\" \"{}\"\n }}\n}}\n", lib.display())).unwrap();
+        assert_eq!(steam::find_game().as_deref(), Some(&*game));
+        for sub in ["", "game", "game/citadel", "game/citadel/addons", "game/citadel/gameinfo.gi", "game/bin"] {
+            assert_eq!(steam::normalize(&lib.join("steamapps/common/Deadlock").join(sub)).as_deref(), Some(&*game), "{sub}");
+        }
+        assert_eq!(steam::normalize(&lib).as_deref(), Some(&*game));
+        assert_eq!(steam::normalize(&home()), None);
+    });
+}
+
+#[test]
+fn browse_and_comments() {
+    isolated("browse_and_comments", || {
+        let e = Env::new();
+        let gb = &e.core.gb;
+        let first = gb.browse(Model::Mod, 1, SORTS[0].1, 0, "").unwrap();
+        assert!(first.cards.len() == 24 && !first.last && first.total == 65);
+        assert!(gb.browse(Model::Mod, 3, SORTS[0].1, 0, "").unwrap().last);
+        assert!(first.cards.iter().find(|c| c.page.id == 689161).unwrap().mature);
+        assert!(gb.browse(Model::Mod, 1, SORTS[0].1, 33324, "scope").unwrap().cards.iter().all(|c| c.subcategory == "Vindicta"));
+        assert_eq!(gb.browse(Model::Mod, 1, "", 0, "vatican").unwrap().cards.len(), 1);
+        assert!(gb.browse(Model::Mod, 1, "", 0, "é").is_err());
+        assert_eq!(gb.browse(Model::Sound, 1, "", 0, "").unwrap().cards[0].thumb, "");
+        assert_eq!(gb.categories(Model::Mod, 33295).unwrap().len(), 5);
+        assert!(gb.page(page(5)).unwrap_err().0.contains("no longer exists"));
+
+        let a = gb.comments(Thread::Page(page(694568)), 1).unwrap();
+        let b = gb.comments(Thread::Page(page(694568)), 2).unwrap();
+        assert!(a.total == 20 && a.list.len() == 15 && !a.last && b.list.len() == 5 && b.last);
+        let all: Vec<i64> = a.list.iter().chain(&b.list).map(|c| c.added).collect();
+        assert!(all.is_sorted_by(|x, y| x > y), "newest first");
+        let bad = a.list.iter().chain(&b.list).find(|c| c.text.contains("not working")).unwrap();
+        let reply = &gb.comments(Thread::Replies(bad.id), 1).unwrap().list[0];
+        assert!(bad.replies == 1 && !bad.by_mod_author && reply.by_mod_author && reply.author == "neoNote");
+    });
+}
+
+#[test]
+fn install_saves_details_and_repairs_gameinfo() {
+    isolated("install_saves_details_and_repairs_gameinfo", || {
+        let e = Env::new();
+        fs::write(e.game.join("gameinfo.gi"), stock()).unwrap();
+        let id = e.get(730715, None, None, None).unwrap(); // a .rar with a folder inside
+        assert_eq!(e.names(), paks(1));
+        assert_eq!(fs::read(e.game.join("gameinfo.gi")).unwrap(), SAMPLE);
+        let m = Library::open(&e.game).mods.remove(0);
+        assert_eq!((m.id.as_str(), m.name.as_str(), m.author.as_str(), m.about(), m.file_id), (id.as_str(), "Custom Vindicta scope (cyan dot)", "vveil", "Vindicta", 1858937));
+        assert_eq!((m.option(), m.paks[0].name.as_str()), ("Vindicta Scope Cyan Dot", "scope/pak01_dir.vpk"));
+        assert!(deadbolt::library::thumb_path(&m).is_some());
+        assert_eq!(fs::read_dir(e.game.join("addons/disabled")).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(home().join(".cache/deadbolt/work")).unwrap().count(), 0);
+    });
+}
+
+#[test]
+fn reads_the_list_of_version_1() {
+    isolated("reads_the_list_of_version_1", || {
+        let e = Env::new();
+        let id = e.get(700001, None, None, None).unwrap();
+        // Version 1 wrote the same fields, but not "version": 2, and it had other settings.
+        let db = home().join(".local/share/deadbolt/library.json");
+        let text = fs::read_to_string(&db).unwrap().replace("\"version\": 2,", "\"version\": 1, \"game_dir\": \"/x\",");
+        fs::write(&db, text).unwrap();
+        fs::write(home().join(".config/deadbolt/settings.json"), format!("{{\"game_dir\": \"{}\", \"mods_on\": false, \"window\": \"AdnQ\", \"zoom\": \"bad\"}}", e.game.display())).unwrap();
+        let core = Core::new().unwrap();
+        assert!(!core.with_library(Library::scan).unwrap());
+        assert_eq!(core.snapshot().mods[0].id, id);
+        assert!(!core.settings().mods_on && core.settings().zoom == 1.0);
+    });
+}
+
+#[test]
+fn options_in_one_download() {
+    isolated("options_in_one_download", || {
+        let e = Env::new();
+        let p = e.core.gb.page(page(650634)).unwrap();
+        let fetch = || e.core.fetch(p.card.clone(), p.files[0].clone(), &|_, _| {}, &AtomicBool::new(false)).unwrap();
+        let package = fetch();
+        let names: Vec<_> = package.sets.iter().map(|s| s.name.clone()).collect();
+        assert_eq!(names, ["Blue version/pak11_dir.vpk", "Main/pak10_dir.vpk", "Red version/pak11_dir.vpk"]);
+        assert_eq!((package.known_choice(None), package.suggestion()), (None, vec![0, 1]));
+        e.core.install(&package, &[1, 2], None).unwrap();
+        assert_eq!(e.names(), paks(2));
+        // Blue and Red have the same file name. The last choice must still be clear.
+        assert_eq!(fetch().known_choice(Some(&e.mods()[0])), Some(vec![1, 2]));
+    });
+}
+
+#[test]
+fn order_toggle_and_remove() {
+    isolated("order_toggle_and_remove", || {
+        let e = Env::new();
+        let ids: Vec<String> = [700001, 700002, 700003].map(|i| e.get(i, None, None, None).unwrap()).into();
+        let [a, b, c] = &ids[..] else { panic!() };
+        let bodies: Vec<_> = ids.iter().map(|i| e.body(i)).collect();
+        e.lib(|l| l.reorder(&[c.clone(), a.clone(), b.clone()]));
+        assert_eq!([c, a, b].map(|i| e.slots(i)), [[1], [2], [3]]);
+        e.lib(|l| l.set_enabled(a, false));
+        assert!(e.slots(b) == [2] && e.names() == paks(2) && e.slots(a).is_empty());
+        e.lib(|l| l.set_enabled(a, true));
+        assert!(e.slots(a) == [2] && ids.iter().map(|i| e.body(i)).eq(bodies));
+        e.lib(|l| l.remove(c));
+        assert!(e.slots(a) == [1] && e.slots(b) == [2] && e.names() == paks(2));
+    });
+}
+
+#[test]
+fn files_that_are_already_there() {
+    isolated("files_that_are_already_there", || {
+        let e = Env::new();
+        e.vpk("pak03_dir.vpk", "models/heroes_staging/haze/haze.vmdl_c", b"x");
+        write_for_tests(&e.game.join("addons/pak07_dir.vpk"), &[("sounds/a.vsnd_c", b"yyy")], Some(0));
+        e.vpk("My Skin.vpk", "materials/a.vmat_c", b"z");
+        e.vpk("PAK09_DIR.VPK", "materials/b.vmat_c", b"zz");
+        assert!(e.lib(Library::scan) && !e.lib(Library::scan));
+        let got: Vec<_> = e.mods().iter().map(|m| (m.name.clone(), m.enabled)).collect();
+        assert_eq!(got, [("pak03".into(), true), ("pak07".into(), true), ("PAK09".into(), true), ("My Skin".to_owned(), false)]);
+        let s = e.core.snapshot();
+        assert_eq!(s.about[&s.mods[0].paks[0].sha256], (1, "Haze: models".into()));
+        // A new mod never overwrites a file, although each download here has the same name.
+        let new = e.get(700001, None, None, None).unwrap();
+        assert_eq!(e.slots(&new), [4]);
+        assert_eq!(e.names(), ["pak01_dir.vpk", "pak02_000.vpk", "pak02_dir.vpk", "pak03_dir.vpk", "pak04_dir.vpk"]);
+        let skin = e.mods().into_iter().find(|m| m.name == "My Skin").unwrap().id;
+        e.lib(|l| l.set_enabled(&skin, true));
+        assert_eq!(e.slots(&skin).len(), 1);
+        let card = e.core.gb.page(page(694568)).unwrap().card;
+        e.lib(|l| l.identify(&skin, &card, None));
+        assert_eq!((e.one(&skin).name.as_str(), e.one(&skin).version.as_str()), ("Vatican Vindicta (CITY NEVERS SLEEPS)", ""));
+    });
+}
+
+#[test]
+fn files_renamed_or_deleted_by_hand() {
+    isolated("files_renamed_or_deleted_by_hand", || {
+        let e = Env::new();
+        let (a, b) = (e.get(700001, None, None, None).unwrap(), e.get(700002, None, None, None).unwrap());
+        let ad = e.game.join("addons");
+        fs::rename(ad.join("pak01_dir.vpk"), ad.join("x")).unwrap();
+        fs::rename(ad.join("pak02_dir.vpk"), ad.join("pak01_dir.vpk")).unwrap();
+        fs::rename(ad.join("x"), ad.join("pak44_dir.vpk")).unwrap();
+        e.lib(Library::scan);
+        assert!(e.mods().len() == 2 && e.slots(&a) == [44] && e.slots(&b) == [1]);
+        fs::remove_file(ad.join("pak44_dir.vpk")).unwrap();
+        e.lib(Library::scan);
+        assert!(e.one(&a).missing() && !e.one(&b).missing());
+        e.get(700001, None, None, Some(&a)).unwrap();
+        assert!(!e.one(&a).missing() && e.mods().len() == 2);
+        // The whole folder disappears, as with a drive that is not connected, and comes back.
+        fs::rename(&ad, e.game.join("gone")).unwrap();
+        e.lib(Library::scan);
+        assert!(e.mods().iter().all(Mod::missing));
+        fs::rename(e.game.join("gone"), &ad).unwrap();
+        e.lib(Library::scan);
+        assert!(e.mods().iter().all(|m| !m.missing() && m.enabled));
+    });
+}
+
+#[test]
+fn interrupted_rename_is_undone() {
+    isolated("interrupted_rename_is_undone", || {
+        let e = Env::new();
+        let ids: Vec<String> = [700001, 700002, 700003].map(|i| e.get(i, None, None, None).unwrap()).into();
+        let bodies: Vec<_> = ids.iter().map(|i| e.body(i)).collect();
+        let (ad, journal) = (e.game.join("addons"), home().join(".local/share/deadbolt/moves.json"));
+        // Build every state that a crash can leave while 1, 2, 3 become 3, 1, 2.
+        let steps: Vec<_> = [(1, 2), (2, 3), (3, 1)].map(|(a, b)| (ad.join(format!("pak{a:02}_dir.vpk")), ad.join(format!(".deadbolt-t-{a}")), ad.join(format!("pak{b:02}_dir.vpk")))).into();
+        for stop in 0..=6 {
+            let phase = if stop > 3 { 2 } else { 1 };
+            fs::write(&journal, serde_json::to_vec(&serde_json::json!({"phase": phase, "steps": steps})).unwrap()).unwrap();
+            for (a, t, _) in steps.iter().take(stop) {
+                fs::rename(a, t).unwrap();
+            }
+            for (_, t, b) in steps.iter().take(stop.saturating_sub(3)) {
+                fs::rename(t, b).unwrap();
+            }
+            let mut fresh = Library::open(&e.game);
+            assert!(!fresh.scan().unwrap(), "stop {stop}");
+            assert_eq!(e.names(), paks(3), "stop {stop}");
+            assert!(ids.iter().map(|i| e.body(i)).eq(bodies.clone()), "stop {stop}");
+            assert!(!journal.exists());
+        }
+        fs::write(&journal, "{ broken").unwrap();
+        assert!(!Library::open(&e.game).scan().unwrap() && !journal.exists());
+    });
+}
+
+#[test]
+fn colors_of_one_skin() {
+    isolated("colors_of_one_skin", || {
+        let e = Env::new();
+        let ids: Vec<String> = [1851504, 1851505, 1851502].map(|f| e.get(691863, Some(f), None, None).unwrap()).into();
+        let on = || ids.iter().map(|i| e.one(i).enabled).collect::<Vec<_>>();
+        assert_eq!(on(), [false, false, true]); // the newest install is on
+        assert!(e.names() == paks(1) && e.one(&ids[2]).version.is_empty()); // "RED" is not a version
+        assert_eq!(e.lib(|l| l.set_enabled(&ids[1], true)), ["yamato_remodel_color_3_red_6aa60.zip"]);
+        assert_eq!(on(), [false, true, false]);
+        assert!(e.body(&ids[1]).ends_with(b"color1"));
+        // Options that change different files can be on together.
+        e.mock.zip(691863, 9, "sword.zip", &[("pak20_dir.vpk", &[("models/heroes_staging/yamato/sword.vmdl_c", b"s")])], "", "", 1_792_206_040);
+        e.get(691863, Some(9), None, None).unwrap();
+        assert!(on()[1] && e.names() == paks(2));
+        // Each color gets the update of the same color.
+        e.mock.archive_files(691863);
+        for (i, n) in ["yamato_remodel_base_corlor_1b2c3.zip", "yamato_remodel_color_2_white_9f8e7.zip", "yamato_remodel_color_3_red_0a1b2.zip"].into_iter().enumerate() {
+            e.mock.zip(691863, 10 + i as u64, n, &[("pak20_dir.vpk", &[("a/b.txt", b"n")])], "", "", 1_799_000_000 + i as i64);
+        }
+        let r = e.core.find_updates(&|_, _| {});
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(r.updates.iter().find(|u| u.mod_id == *id).unwrap().pick.as_ref().unwrap().id, 10 + i as u64);
+        }
+    });
+}
+
+#[test]
+fn update_keeps_variant_place_and_state() {
+    isolated("update_keeps_variant_place_and_state", || {
+        let e = Env::new();
+        let other = e.get(700001, None, None, None).unwrap();
+        let ns = e.get(694568, Some(1852032), None, None).unwrap();
+        e.lib(|l| l.reorder(&[ns.clone(), other.clone()]));
+        e.lib(|l| l.set_enabled(&ns, false));
+        assert!(e.core.find_updates(&|_, _| {}).updates.is_empty());
+        e.mock.archive_files(694568);
+        e.mock.zip(694568, 1955431, "vaticanvindicta.zip", &[("pak96_dir.vpk", &[("models/a.vmdl_c", b"new")])], "1.2.3", "Fixed scope clicking noise", 1_798_289_059);
+        e.mock.zip(694568, 1955432, "vaticanvindicta_-_noscope.zip", &[("pak96_dir.vpk", &[("models/a.vmdl_c", b"new-ns")])], "1.2.3", "Without the custom scope", 1_798_289_063);
+        let r = e.core.find_updates(&|_, _| {});
+        assert!(r.updates.len() == 1 && r.updates[0].pick.as_ref().unwrap().id == 1955432 && r.updates[0].options.len() == 2);
+        e.get(694568, Some(1955432), None, Some(&ns)).unwrap();
+        let m = e.one(&ns);
+        assert!(m.version == "1.2.3" && m.file_id == 1955432 && !m.enabled && e.mods()[0].id == ns && e.body(&ns).ends_with(b"new-ns"));
+        assert_eq!(fs::read_dir(e.game.join("addons/disabled")).unwrap().count(), 1);
+        // The page goes down. The mod and its details stay.
+        e.mock.withhold(694568);
+        let r = e.core.find_updates(&|_, _| {});
+        assert!(r.updates.is_empty() && r.failed.len() == 1 && e.one(&ns).author == "neoNote");
+    });
+}
+
+#[test]
+fn bad_downloads_change_nothing() {
+    isolated("bad_downloads_change_nothing", || {
+        let e = Env::new();
+        e.mock.break_checksum(700001);
+        assert!(e.get(700001, None, None, None).unwrap_err().0.contains("checksum"));
+        e.mock.raw(700002, 77, "cfg.zip", b"not a zip".into(), "", "", 1);
+        assert!(e.get(700002, Some(77), None, None).unwrap_err().0.contains("damaged"));
+        e.mock.zip(700003, 78, "cfg.zip", &[], "", "", 1);
+        assert!(e.get(700003, Some(78), None, None).unwrap_err().0.contains("no .vpk"));
+        let fake = home().join("b.vpk");
+        fs::write(&fake, b"not a vpk at all").unwrap();
+        assert!(e.core.open_local(&fake).err().unwrap().0.contains("not a VPK"));
+        let p = e.core.gb.page(page(700004)).unwrap();
+        assert!(matches!(e.core.fetch(p.card, p.files[0].clone(), &|_, _| {}, &AtomicBool::new(true)), Err(Stop::Cancelled)));
+        assert!(e.mods().is_empty() && e.names().is_empty());
+        assert_eq!(fs::read_dir(home().join(".cache/deadbolt/work")).unwrap().count(), 0);
+        e.mock.stop();
+        // A copy that fails leaves no files behind.
+        let sets = deadbolt::archive::group_vpks(&[home().join("gone_dir.vpk")], &home());
+        assert!(Staged::copy(&e.game, "x", &sets.iter().collect::<Vec<_>>()).is_err());
+        assert_eq!(fs::read_dir(e.game.join("addons/disabled")).unwrap().count(), 0);
+    });
+}
+
+#[test]
+fn archive_cannot_write_outside_or_follow_links() {
+    isolated("archive_cannot_write_outside_or_follow_links", || {
+        let (src, work) = (home().join("src"), home().join("x/y/w"));
+        write_for_tests(&src.join("ok_dir.vpk"), &[("a/b.txt", b"1")], None);
+        fs::create_dir_all(&work).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", src.join("link_dir.vpk")).unwrap();
+        let zip = home().join("evil.7z");
+        let tool = concat!(env!("CARGO_MANIFEST_DIR"), "/packaging/bin/7zzs");
+        // -snl stores the link itself.
+        assert!(std::process::Command::new(tool).args(["a", "-snl"]).arg(&zip).arg("./*").current_dir(&src).output().unwrap().status.success());
+        let sets = extract_vpks(&zip, "evil.7z", &work).unwrap_or_default();
+        assert!(sets.iter().all(|s| s.main.starts_with(&work) && !s.main.is_symlink()));
+    });
+}
+
+#[test]
+fn damaged_list_and_the_limit_of_99() {
+    isolated("damaged_list_and_the_limit_of_99", || {
+        let e = Env::new();
+        let a = e.get(700001, None, None, None).unwrap();
+        e.lib(|l| l.save());
+        let db = home().join(".local/share/deadbolt/library.json");
+        fs::write(&db, "{ broken").unwrap();
+        let mut lib = Library::open(&e.game);
+        lib.scan().unwrap();
+        assert_eq!(lib.mods[0].id, a);
+        assert!(fs::read_dir(db.parent().unwrap()).unwrap().flatten().any(|f| f.file_name().to_string_lossy().starts_with("library-damaged")));
+        for i in 2..=99 {
+            e.vpk(&format!("pak{i:02}_dir.vpk"), &format!("a/{i}.txt"), format!("{i}").as_bytes());
+        }
+        e.lib(Library::scan);
+        assert!(e.get(700002, None, None, None).unwrap_err().0.contains("99"));
+        assert!(e.names().len() == 99 && e.mods().len() == 99);
+        // Two mods that change the same file.
+        let over = e.lib(|l| Ok(l.overlaps()));
+        assert!(over.is_empty());
+        e.vpk("pak05_dir.vpk", "a/2.txt", b"same file");
+        e.lib(Library::scan);
+        assert_eq!(e.lib(|l| Ok(l.overlaps())).values().next().unwrap()[0].1, 1);
+    });
+}
+
+#[test]
+fn desktop_entry_and_second_start() {
+    isolated("desktop_entry_and_second_start", || {
+        desktop::write_menu_entry(true).unwrap();
+        let entry = home().join(".local/share/applications/deadbolt.desktop");
+        let text = fs::read_to_string(&entry).unwrap();
+        assert!(text.contains("%u\n") && text.contains("x-scheme-handler/deadlock-mod-manager;"));
+        let list = home().join(".config/mimeapps.list");
+        fs::create_dir_all(list.parent().unwrap()).unwrap();
+        fs::write(&list, "[Default Applications]\nx-scheme-handler/deadlock-mod-manager=deadbolt.desktop\ntext/plain=a.desktop\n").unwrap();
+        desktop::remove_menu_entry();
+        assert!(!entry.exists() && fs::read_to_string(&list).unwrap() == "[Default Applications]\ntext/plain=a.desktop\n");
+
+        let single::Start::First(Some(listener)) = single::start("") else { panic!() };
+        let (tx, rx) = std::sync::mpsc::channel();
+        single::listen(listener, move |l| tx.send(l).unwrap());
+        assert!(matches!(single::start("https://gamebanana.com/mods/1"), single::Start::HandedOver));
+        assert_eq!(rx.recv().unwrap(), "https://gamebanana.com/mods/1");
+    });
+}
