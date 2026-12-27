@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Deadbolt
+Comment=Manage Deadlock mods
+Exec=deadbolt %u
+Icon=deadbolt
+Terminal=false
+Categories=Game;Utility;
+StartupWMClass=deadbolt
