@@ -321,12 +321,102 @@ fn keys() {
         e.ui.step();
         e.ui.event(eframe::egui::Event::Text("scope".into()));
         e.settle();
-        e.see("1 results on GameBanana");
+        e.see("1 result on GameBanana");
         e.click("Custom Vindicta scope (cyan dot) by vveil");
         e.see("Vindicta Scope Cyan Dot");
         e.ui.key_press(Key::Escape);
         e.settle();
-        e.see("1 results on GameBanana");
+        e.see("1 result on GameBanana");
+    });
+}
+
+#[test]
+fn popular_and_recent_first() {
+    isolated("popular_and_recent_first", || {
+        let mut e = Env::new();
+        let now = chrono::Utc::now().timestamp();
+        let day = 86_400;
+        e.mock.make_quiet(now - 50 * day);
+        e.mock.stats(694568, 900, 200_000, now - 700 * day, now - 690 * day);
+        e.mock.stats(730715, 80, 12_700, now - 14 * day, now - 7 * day);
+        // From left to right, then from top to bottom.
+        let place = |e: &Env, name: &str| {
+            let r = e.ui.get_by_role_and_label(Role::Button, name).rect();
+            (r.top() as i32, r.left() as i32)
+        };
+        let (loved, recent) = ("Vatican Vindicta (CITY NEVERS SLEEPS) by neoNote", "Custom Vindicta scope (cyan dot) by vveil");
+        e.click("Browse");
+        e.see("65 results on GameBanana");
+        assert_eq!(e.ui.query_all_by_role(Role::Button).filter(|n| n.accesskit_node().label().is_some_and(|l| l.contains(" by "))).map(|n| (n.rect().top() as i32, n.rect().left() as i32)).min(), Some(place(&e, recent)));
+        let write = |e: &mut Env, text: &str| {
+            e.ui.key_press_modifiers(Modifiers::COMMAND, Key::F);
+            e.settle();
+            e.ui.key_press_modifiers(Modifiers::COMMAND, Key::A);
+            e.ui.event(eframe::egui::Event::Text(text.into()));
+            e.settle();
+        };
+        write(&mut e, "vindicta");
+        assert!(place(&e, recent) < place(&e, loved));
+        assert_eq!(e.mock.hits("Util/Search"), 0);
+        // The user can choose the order of a search too.
+        e.ui.get_by_label("Order").click();
+        e.settle();
+        e.click("Most liked");
+        assert!(place(&e, loved) < place(&e, recent));
+        // Only the site knows the downloads.
+        e.ui.get_by_label("Order").click();
+        e.settle();
+        e.click("Most downloaded");
+        assert_eq!(e.mock.hits("Generic_MostDownloaded"), 1);
+        assert!(place(&e, loved) < place(&e, recent));
+        // No result here: ask the site.
+        write(&mut e, "nothing has this name");
+        e.see("GameBanana has no result for this search.");
+    });
+}
+
+#[test]
+fn scrolling_while_the_list_loads() {
+    isolated("scrolling_while_the_list_loads", || {
+        let mut e = Env::new();
+        let now = chrono::Utc::now().timestamp();
+        for i in 0..700 {
+            e.mock.add("Mod", 100_000 + i, &format!("Extra {i}"), "someone", 31713, 0, "", "show");
+            e.mock.stats(100_000 + i, i % 50, i * 20, now - 86_400 * (40 + i as i64), now - 86_400 * (30 + i as i64));
+        }
+        // The site stops after 550 mods.
+        e.mock.refuse(Some("_nPerpage=50&_nPage=12"));
+        e.click("Browse");
+        e.see("These are the newest mods");
+        let first = |e: &Env| e.ui.state().first_mods(30);
+        let before = first(&e);
+        e.ui.hover_at(eframe::egui::pos2(600.0, 500.0));
+        for _ in 0..5 {
+            e.ui.event(eframe::egui::Event::MouseWheel { unit: eframe::egui::MouseWheelUnit::Point, delta: vec2(0.0, -300.0), phase: eframe::egui::TouchPhase::Move, source: eframe::egui::MouseWheelSource::Wheel, modifiers: Modifiers::NONE });
+            e.settle();
+        }
+        e.mock.refuse(None);
+        e.ui.state_mut().refresh_now();
+        e.settle();
+        e.see("765 results on GameBanana");
+        assert_eq!(first(&e), before, "the list moved");
+        assert_eq!(e.ui.state().first_mods(9999).len(), 765);
+    });
+}
+
+#[test]
+fn search_before_the_list_is_there() {
+    isolated("search_before_the_list_is_there", || {
+        let mut e = Env::new();
+        e.mock.refuse(Some("_nPerpage=50"));
+        e.click("Browse");
+        e.see("65 results on GameBanana"); // the site gives the page
+        e.ui.key_press_modifiers(Modifiers::COMMAND, Key::F);
+        e.settle();
+        e.ui.event(eframe::egui::Event::Text("yamato remodel".into()));
+        e.settle();
+        e.see("1 result on GameBanana");
+        assert_eq!(e.mock.hits("Util/Search"), 1);
     });
 }
 

@@ -24,6 +24,8 @@ pub enum Lane {
     Download,
     /// Changes to the mod files. One at a time, in order.
     Files,
+    /// The search list. This can take a minute, so nothing else may wait for it.
+    Index,
 }
 
 struct Queue {
@@ -52,7 +54,7 @@ impl Post {
 pub struct Tasks {
     post: Post,
     rx: Receiver<Done>,
-    lanes: [Arc<Queue>; 4],
+    lanes: [Arc<Queue>; 5],
 }
 
 impl Tasks {
@@ -66,7 +68,7 @@ impl Tasks {
             }
             q
         };
-        Self { post: Post { tx, ctx: ctx.clone() }, rx, lanes: [lane(4, false), lane(6, true), lane(2, false), lane(1, false)] }
+        Self { post: Post { tx, ctx: ctx.clone() }, rx, lanes: [lane(4, false), lane(6, true), lane(2, false), lane(1, false), lane(2, false)] }
     }
 
     pub fn post(&self) -> Post {

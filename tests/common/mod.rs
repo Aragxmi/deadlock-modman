@@ -68,6 +68,8 @@ struct Data {
     files: BTreeMap<u64, Vec<u8>>,
     posts: BTreeMap<String, Vec<Value>>,
     hits: Vec<String>,
+    /// Answer "too many requests" to addresses with this text.
+    refuse: Option<String>,
 }
 
 #[derive(Clone)]
@@ -202,6 +204,31 @@ impl Mock {
         d.mods.get_mut(&("Mod".into(), page)).unwrap()["_aFiles"].as_array_mut().unwrap().push(f);
     }
 
+    /// Likes, views, and the times when a mod was added and updated.
+    pub fn stats(&self, id: u64, likes: u64, views: u64, added: i64, updated: i64) {
+        let mut d = self.data.lock().unwrap();
+        let m = d.mods.get_mut(&("Mod".into(), id)).unwrap();
+        for (key, v) in [("_nLikeCount", likes as i64), ("_nViewCount", views as i64), ("_tsDateAdded", added), ("_tsDateUpdated", updated)] {
+            m[key] = v.into();
+        }
+    }
+
+    /// Nobody looks at the mods, and they are not new.
+    pub fn make_quiet(&self, at: i64) {
+        let ids: Vec<u64> = self.data.lock().unwrap().mods.keys().filter(|k| k.0 == "Mod").map(|k| k.1).collect();
+        for id in ids {
+            self.stats(id, 2, 300, at, at);
+        }
+    }
+
+    pub fn remove(&self, id: u64) {
+        self.data.lock().unwrap().mods.remove(&("Mod".into(), id));
+    }
+
+    pub fn refuse(&self, part: Option<&str>) {
+        self.data.lock().unwrap().refuse = part.map(str::to_owned);
+    }
+
     /// Mark all current files of a page as replaced.
     pub fn archive_files(&self, page: u64) {
         let mut d = self.data.lock().unwrap();
@@ -230,10 +257,14 @@ impl Mock {
         let q = |k: &str| url.query_pairs().find(|p| p.0 == k).map(|p| p.1.into_owned());
         let path = url.path().to_owned();
         let mut d = self.data.lock().unwrap();
+        let refused = d.refuse.as_ref().is_some_and(|r| target.contains(r));
         d.hits.push(target);
         let mut send = |status: &str, body: &[u8]| {
             let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).and_then(|()| stream.write_all(body));
         };
+        if refused {
+            return send("429 Too Many Requests", b"slow down");
+        }
         if let Some(id) = path.strip_prefix("/dl/") {
             return send(&format!("302 Found\r\nLocation: /files/{id}"), &[]);
         }
@@ -259,7 +290,15 @@ impl Mock {
             [model, "Index"] => {
                 let cat = q("_aFilters[Generic_Category]").and_then(|c| c.parse::<u64>().ok());
                 let name = q("_aFilters[Generic_Name]").map(|n| n.trim_start_matches("contains,").to_owned()).unwrap_or_default();
-                let rows = of(model).into_iter().filter(|m| cat.is_none_or(|c| m["cats"].as_array().unwrap().contains(&c.into())) && has(m, &name)).map(public).collect();
+                let key = match q("_sSort").as_deref() {
+                    Some("Generic_NewAndUpdated") => "_tsDateUpdated",
+                    Some("Generic_Newest") => "_tsDateAdded",
+                    Some("Generic_MostLiked") => "_nLikeCount",
+                    _ => "_nViewCount",
+                };
+                let mut all = of(model);
+                all.sort_by_key(|m| std::cmp::Reverse(m[key].as_i64()));
+                let rows = all.into_iter().filter(|m| cat.is_none_or(|c| m["cats"].as_array().unwrap().contains(&c.into())) && has(m, &name)).map(public).collect();
                 page(rows, q("_nPerpage").unwrap().parse().unwrap())
             }
             ["Util", "Search", "Results"] => page(of(&q("_sModelName").unwrap()).into_iter().filter(|m| has(m, &q("_sSearchString").unwrap())).map(public).collect(), 15),

@@ -5,6 +5,7 @@ pub mod config;
 pub mod desktop;
 pub mod gamebanana;
 pub mod gameinfo;
+pub mod index;
 pub mod library;
 pub mod logger;
 pub mod richtext;

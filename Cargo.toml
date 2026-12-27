@@ -1,6 +1,6 @@
 [package]
 name = "deadbolt"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "A Deadlock mod manager for Linux"

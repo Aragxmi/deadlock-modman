@@ -471,6 +471,7 @@ impl App {
             self.close_view();
         }
         if self.page == Page::Browse && self.view.is_none() && pressed(Modifiers::NONE, Key::F5) {
+            self.refresh_now();
             self.reload_browse();
         }
     }

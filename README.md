@@ -35,6 +35,12 @@ Two commands work without a window:
 | Settings | `~/.config/deadbolt/settings.json` |
 | Pictures, log | `~/.cache/deadbolt/` |
 
+## Search
+
+The first list and each search show the mods first that are **popular and recent**. The app calculates this from the likes, the views, and the dates when the mod was added and updated. You can choose another order, such as **Newest** or **Most liked**, also for a search.
+
+For fast searches, the app keeps a copy of the GameBanana list on your computer (names, authors, numbers and picture links, about 4 MB). The first copy takes a minute or two, and you can use the app during this time. After that, the app reads only the new mods when you open **Browse**. Once in two weeks it reads the full list again. To delete the copy, delete `~/.cache/deadbolt/index`.
+
 ## Groups
 
 Some mods have a main file and extra files, such as recolors or sounds. In Deadbolt, an extra file can be an **add-on** of the main mod:

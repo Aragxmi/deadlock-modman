@@ -3,6 +3,7 @@
 use crate::{Error, Result, VERSION, err, io_reason};
 use md5::{Digest, Md5};
 use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -14,21 +15,53 @@ use std::time::Duration;
 const GAME_ID: u64 = 20948;
 const SITE: &str = "https://gamebanana.com";
 const PAGE: u64 = 24;
+/// The site does not give more in one page.
+const LONG_PAGE: u64 = 50;
 const MAX_JSON: u64 = 16 * 1024 * 1024;
 const MAX_IMAGE: u64 = 24 * 1024 * 1024;
 const MAX_DOWNLOAD: u64 = 8 * 1024 * 1024 * 1024;
 pub const SKINS: u64 = 33295;
 
-pub const SORTS: [(&str, &str); 6] = [
-    ("Most downloaded", "Generic_MostDownloaded"),
-    ("New and updated", "Generic_NewAndUpdated"),
-    ("Newest", "Generic_Newest"),
-    ("Most liked", "Generic_MostLiked"),
-    ("Most viewed", "Generic_MostViewed"),
-    ("A to Z", "Generic_Alphabetically"),
-];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Order {
+    /// Popular and recent. The site does not have this order, so the app makes it.
+    Hot,
+    Downloaded,
+    Updated,
+    Newest,
+    Liked,
+    Viewed,
+    Name,
+}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+impl Order {
+    pub const ALL: [Self; 7] = [Self::Hot, Self::Downloaded, Self::Updated, Self::Newest, Self::Liked, Self::Viewed, Self::Name];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hot => "Popular and recent",
+            Self::Downloaded => "Most downloaded",
+            Self::Updated => "New and updated",
+            Self::Newest => "Newest",
+            Self::Liked => "Most liked",
+            Self::Viewed => "Most viewed",
+            Self::Name => "A to Z",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Downloaded => "Generic_MostDownloaded",
+            Self::Hot | Self::Updated => "Generic_NewAndUpdated",
+            Self::Newest => "Generic_Newest",
+            Self::Liked => "Generic_MostLiked",
+            Self::Viewed => "Generic_MostViewed",
+            Self::Name => "Generic_Alphabetically",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Model {
     Mod,
     Sound,
@@ -55,7 +88,7 @@ impl Model {
 }
 
 /// Which GameBanana page a mod comes from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PageId {
     pub model: Model,
     pub id: u64,
@@ -88,7 +121,7 @@ impl ModFile {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModCard {
     pub page: PageId,
     pub name: String,
@@ -373,12 +406,31 @@ impl GameBanana {
         }
     }
 
-    pub fn browse(&self, model: Model, page: u64, sort: &str, category: u64, query: &str) -> Result<Listing> {
+    /// Is this the real site, and not a test?
+    pub fn is_live(&self) -> bool {
+        self.base.starts_with(SITE)
+    }
+
+    /// One long page of all mods, with the last update first.
+    pub fn newest(&self, model: Model, page: u64) -> Result<Listing> {
+        let data = self.get(&format!("{}/Index", model.name()), &[
+            ("_nPerpage", LONG_PAGE.to_string()),
+            ("_nPage", page.to_string()),
+            ("_sSort", Order::Updated.key().into()),
+            ("_aFilters[Generic_Game]", GAME_ID.to_string()),
+        ])?;
+        let rows = list(&data["_aRecords"]);
+        let (total, last) = paging(&data, page, rows.len());
+        Ok(Listing { cards: rows.iter().filter_map(|r| card(r, model)).collect(), total, last })
+    }
+
+    pub fn browse(&self, model: Model, page: u64, order: Order, category: u64, query: &str) -> Result<Listing> {
         let query = query.trim();
-        let data = if !query.is_empty() && category == 0 {
-            if query.chars().count() < 2 {
-                return Err(err!("Type at least two letters to search."));
-            }
+        if !query.is_empty() && query.chars().count() < 2 {
+            return Err(err!("Type at least two letters to search."));
+        }
+        // The search of the site has only its own order.
+        let data = if !query.is_empty() && category == 0 && order == Order::Hot {
             self.get("Util/Search/Results", &[
                 ("_sModelName", model.name().into()),
                 ("_sOrder", "best_match".into()),
@@ -387,7 +439,7 @@ impl GameBanana {
                 ("_nPage", page.to_string()),
             ])?
         } else {
-            let mut params = vec![("_nPerpage", PAGE.to_string()), ("_nPage", page.to_string()), ("_sSort", sort.into())];
+            let mut params = vec![("_nPerpage", PAGE.to_string()), ("_nPage", page.to_string()), ("_sSort", order.key().into())];
             params.push(match category {
                 0 => ("_aFilters[Generic_Game]", GAME_ID.to_string()),
                 c => ("_aFilters[Generic_Category]", c.to_string()),

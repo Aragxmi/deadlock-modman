@@ -42,7 +42,7 @@ pub fn one_line(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -
 
 pub fn lines(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32, rows: usize) -> Arc<Galley> {
     let mut job = LayoutJob::simple(text.replace(['\n', '\r'], " "), font, color, width.max(8.0));
-    job.wrap = TextWrapping { max_width: width.max(8.0), max_rows: rows, break_anywhere: false, ..TextWrapping::default() };
+    job.wrap = TextWrapping { max_width: width.max(8.0), max_rows: rows, break_anywhere: rows == 1, ..TextWrapping::default() };
     ui.painter().layout_job(job)
 }
 

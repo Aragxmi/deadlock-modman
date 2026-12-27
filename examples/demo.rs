@@ -95,6 +95,20 @@ fn main() {
     mock.post("Post/9002", 9101, now - 8 * 3600, "neoNote", "<p>Yes, I will fix it this week.</p>", 0, &["Submitter"]);
     mock.post("Post/9002", 9102, now - 7 * 3600, "MoleOnWheels", "<p>Nice, thank you</p>", 0, &[]);
     mock.post("Post/9006", 9103, now - 7 * day, "neoNote", "<p>Please try the new file.</p>", 0, &["Submitter"]);
+    // Numbers for the order of the list.
+    mock.make_quiet(now - 80 * day);
+    for i in 0..60u64 {
+        mock.stats(700_000 + i, (i * 37) % 90, (i * 997) % 30_000, now - (i as i64 * 13 % 400) * day, now - (i as i64 * 7 % 200) * day);
+    }
+    for (id, likes, views, added, updated) in [(650_634, 330, 271_701, 326, 4), (756_293, 80, 12_733, 14, 7), (694_568, 412, 80_100, 60, 6), (730_715, 36, 5_020, 58, 58), (691_863, 210, 40_300, 74, 70), (800_001, 55, 9_100, 40, 3)] {
+        mock.stats(id, likes, views, now - added * day, now - updated * day);
+    }
+    // As many mods as the real site has: DEMO_MODS=8600
+    let more: u64 = std::env::var("DEMO_MODS").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+    for i in 0..more {
+        mock.add("Mod", 100_000 + i, &format!("Number {i} with a name of the usual length"), &format!("author{}", i % 700), 33295, [33306, 33311, 33324, 33327, 33328][i as usize % 5], "1.0", "show");
+        mock.stats(100_000 + i, i % 60, i * 3 % 9000, now - (i as i64 % 700 + 1) * day, now - (i as i64 % 600 + 1) * day);
+    }
     println!("ready");
     loop {
         std::thread::park();

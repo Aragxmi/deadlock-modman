@@ -4,6 +4,7 @@ use crate::archive::{VpkSet, default_choice, extract_vpks};
 use crate::config::{Settings, backup_dir, cache_dir};
 use crate::gamebanana::{GameBanana, ModCard, ModFile, Model, PageId, Stop, find_update, same_variant};
 use crate::gameinfo::{self, Outcome};
+use crate::index::Store;
 use crate::library::{self, Library, Mod, Place, Staged};
 use crate::vpk::describe;
 use crate::{Result, err, io_reason, steam};
@@ -139,6 +140,7 @@ pub struct Installed {
 
 pub struct Core {
     pub gb: GameBanana,
+    pub index: Store,
     settings: Mutex<Settings>,
     library: Mutex<Option<Library>>,
     about: Mutex<HashMap<String, (usize, String)>>,
@@ -150,6 +152,7 @@ impl Core {
         let game = Some(settings.game_dir.clone()).filter(|p| steam::is_game_dir(p)).or_else(steam::find_game);
         let core = Self {
             gb: GameBanana::new()?,
+            index: Store::default(),
             settings: Mutex::new(settings),
             library: Mutex::default(),
             about: Mutex::default(),

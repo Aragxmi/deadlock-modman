@@ -4,7 +4,8 @@ mod common;
 
 use common::{Mock, SAMPLE, home, isolated, make_game, stock};
 use deadbolt::archive::extract_vpks;
-use deadbolt::gamebanana::{Model, PageId, Stop, Thread, SORTS};
+use deadbolt::index::{Ask, Store};
+use deadbolt::gamebanana::{Model, PageId, Stop, Thread, Order};
 use deadbolt::library::{Edit, Library, Mod, PageEdit, Place, Placed, Staged};
 use deadbolt::service::Core;
 use deadbolt::vpk::write_for_tests;
@@ -128,14 +129,14 @@ fn browse_and_comments() {
     isolated("browse_and_comments", || {
         let e = Env::new();
         let gb = &e.core.gb;
-        let first = gb.browse(Model::Mod, 1, SORTS[0].1, 0, "").unwrap();
+        let first = gb.browse(Model::Mod, 1, Order::Downloaded, 0, "").unwrap();
         assert!(first.cards.len() == 24 && !first.last && first.total == 65);
-        assert!(gb.browse(Model::Mod, 3, SORTS[0].1, 0, "").unwrap().last);
-        assert!(first.cards.iter().find(|c| c.page.id == 689161).unwrap().mature);
-        assert!(gb.browse(Model::Mod, 1, SORTS[0].1, 33324, "scope").unwrap().cards.iter().all(|c| c.subcategory == "Vindicta"));
-        assert_eq!(gb.browse(Model::Mod, 1, "", 0, "vatican").unwrap().cards.len(), 1);
-        assert!(gb.browse(Model::Mod, 1, "", 0, "é").is_err());
-        assert_eq!(gb.browse(Model::Sound, 1, "", 0, "").unwrap().cards[0].thumb, "");
+        assert!(gb.browse(Model::Mod, 3, Order::Downloaded, 0, "").unwrap().last);
+        assert!(gb.browse(Model::Mod, 1, Order::Name, 0, "content warning").unwrap().cards[0].mature);
+        assert!(gb.browse(Model::Mod, 1, Order::Downloaded, 33324, "scope").unwrap().cards.iter().all(|c| c.subcategory == "Vindicta"));
+        assert_eq!(gb.browse(Model::Mod, 1, Order::Hot, 0, "vatican").unwrap().cards.len(), 1);
+        assert!(gb.browse(Model::Mod, 1, Order::Hot, 0, "é").is_err());
+        assert_eq!(gb.browse(Model::Sound, 1, Order::Hot, 0, "").unwrap().cards[0].thumb, "");
         assert_eq!(gb.categories(Model::Mod, 33295).unwrap().len(), 5);
         assert!(gb.page(page(5)).unwrap_err().0.contains("no longer exists"));
 
@@ -147,6 +148,84 @@ fn browse_and_comments() {
         let bad = a.list.iter().chain(&b.list).find(|c| c.text.contains("not working")).unwrap();
         let reply = &gb.comments(Thread::Replies(bad.id), 1).unwrap().list[0];
         assert!(bad.replies == 1 && !bad.by_mod_author && reply.by_mod_author && reply.author == "neoNote");
+    });
+}
+
+/// Change the times in the saved search list, as if the app read it so many seconds ago.
+fn age_index(seconds: i64) {
+    let path = home().join(".cache/deadbolt/index/mod.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for key in ["all", "recent", "new"] {
+        v["times"][key] = (v["times"][key].as_i64().unwrap() - seconds).into();
+    }
+    for row in v["cards"].as_array_mut().unwrap() {
+        row[0] = (row[0].as_i64().unwrap() - seconds).into();
+    }
+    fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+}
+
+#[test]
+fn search_list() {
+    isolated("search_list", || {
+        let e = Env::new();
+        let now = chrono::Utc::now().timestamp();
+        let day = 86_400;
+        // 65 mods on two long pages.
+        e.mock.make_quiet(now - 50 * day);
+        e.mock.stats(694568, 900, 200_000, now - 700 * day, now - 690 * day); // loved, but old
+        e.mock.stats(730715, 80, 12_700, now - 14 * day, now - 7 * day); // popular and recent
+        e.mock.stats(700002, 1, 40, now - 3600, now - 3600); // new
+        let pages = || e.mock.hits("_nPerpage=50");
+        let store = Store::default();
+        let refresh = |s: &Store| s.refresh(&e.core.gb, Model::Mod, &|| ());
+        let find = |s: &Store, text: &str, hero: &str, order| {
+            let ask = Ask { text: text.into(), category: String::new(), hero: hero.into(), order };
+            s.with(Model::Mod, |i| i.search(&ask, now)).unwrap().iter().map(|c| c.page.id).collect::<Vec<_>>()
+        };
+        assert!(store.with(Model::Mod, |_| ()).is_none());
+
+        // The site stops the app in the middle. It goes on from there the next time.
+        e.mock.refuse(Some("_nPerpage=50&_nPage=2"));
+        assert!(refresh(&store).unwrap_err().0.contains("too many requests"));
+        assert_eq!(store.with(Model::Mod, |i| (i.is_complete(), i.percent())), Some((false, 76)));
+        e.mock.refuse(None);
+        refresh(&store).unwrap();
+        assert_eq!(store.with(Model::Mod, |i| (i.is_complete(), i.percent())), Some((true, 100)));
+        assert_eq!(find(&store, "", "", Order::Hot).len(), 65);
+        assert_eq!(find(&store, "vindicta", "", Order::Hot)[0], 730715);
+        assert_eq!(find(&store, "vindicta", "", Order::Liked)[0], 694568);
+        assert_eq!(find(&store, "vindicta", "", Order::Newest)[0], 700002);
+        assert!(find(&store, "midnight", "Haze", Order::Hot).len() == 12 && find(&store, "abrams", "Haze", Order::Hot).is_empty());
+
+        // The next start reads the file, and asks for nothing.
+        let n = pages();
+        let store = Store::default();
+        refresh(&store).unwrap();
+        assert!(pages() == n && find(&store, "", "", Order::Hot).len() == 65);
+
+        // Later it reads only the first page, which has the new mods.
+        age_index(2 * 3600);
+        e.mock.add("Mod", 800_100, "Vindicta in space", "neoNote", 33295, 33324, "", "show");
+        e.mock.stats(800_100, 500, 9_000, now - 600, now - 600);
+        e.mock.remove(700_059);
+        let store = Store::default();
+        refresh(&store).unwrap();
+        assert_eq!(pages(), n + 1);
+        assert_eq!(find(&store, "vindicta", "", Order::Hot)[..2], [800_100, 730715]);
+        assert_eq!(find(&store, "", "", Order::Hot).len(), 66);
+
+        // After two weeks it reads all pages, and forgets the mod that is gone.
+        age_index(15 * day);
+        let store = Store::default();
+        refresh(&store).unwrap();
+        assert_eq!((pages(), find(&store, "", "", Order::Hot).len()), (n + 3, 65));
+
+        // A damaged file is the same as no file. An empty answer changes nothing.
+        fs::write(home().join(".cache/deadbolt/index/mod.json"), b"{\"format\":1,").unwrap();
+        let store = Store::default();
+        refresh(&store).unwrap();
+        assert_eq!(find(&store, "", "", Order::Hot).len(), 65);
+        assert_eq!(fs::read_dir(home().join(".cache/deadbolt/index")).unwrap().count(), 1);
     });
 }
 
