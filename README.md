@@ -8,6 +8,8 @@ A small Deadlock mod manager for Linux.
 
 ## Run
 
+Download `Deadbolt-x86_64.AppImage` from the [releases page](https://github.com/Aragxmi/deadlock-modman/releases), then run:
+
 ```sh
 chmod +x Deadbolt-x86_64.AppImage
 ./Deadbolt-x86_64.AppImage
@@ -39,3 +41,9 @@ python -m deadbolt
 ```
 
 `packaging/build.sh` builds the AppImage. `pytest tests` runs the tests. The tests need `pytest`, `pillow`, `7z` and `rar`.
+
+## License
+
+You can use, change and share Deadbolt for free. You cannot sell it. The license is MIT with the Commons Clause. See [LICENSE](LICENSE).
+
+The bundled programs, libraries and fonts keep their own licenses. See [packaging/licenses](packaging/licenses/README.txt).
